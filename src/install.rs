@@ -361,6 +361,83 @@ description: "Always route local shell commands, searches, git, builds, and web 
 - Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
 "#;
 
+/// 温和只读优先规则（不强制接管高危写操作，适合注重宿主沙箱边界的团队与个人）。
+const SOFT_AGENT_RULE_CONTENT: &str = r#"# fastsh Usage (Windows — Read-Only First)
+- Prefer `fastsh` MCP (`run_batch`, `run`, `session`) for fast read-only exploration, code/doc search (`rg`, `fd`, `outline`, `slice`), log inspection, `git status`/`diff`/`log`, and web doc distillation (`fetch`).
+- Batch independent read-only lookups into 1 `fastsh/run_batch` call (`cwd` + `cmds: [...]`), or chain dependent queries with `jobs` + `after`.
+- Keep inline output compact (< 8.8 KB): pass `compact: true` for noisy build/test logs, and use `fetch --find`/`--section`/`--lines` to avoid host file spills.
+- Keep mutating or high-risk host actions (installing packages, modifying system state, deleting files, or running untrusted scripts) on the host agent's native sandboxed shell unless explicitly requested.
+"#;
+
+/// Antigravity 专用温和只读优先规则（包含 `always_on` 前置头，不依赖强制拦截钩子）。
+const AGY_SOFT_RULE_CONTENT: &str = r#"---
+trigger: always_on
+description: "Prefer fastsh MCP for fast read-only exploration, batch searches, and web/log distillation while keeping mutating commands on the native sandboxed shell."
+---
+
+# fastsh Usage (Windows — Read-Only First)
+- Prefer `fastsh` MCP (`run_batch`, `run`, `session`) for read-only codebase exploration, searches (`rg`, `fd`), outlines (`outline` supports code, Markdown, and TOML), targeted line slices (`slice file:a-b`), `git` inspection, and web distillation (`fetch`).
+- Batch multiple independent lookups into a single `fastsh/run_batch` call (`cwd` + `cmds: [...]`) to avoid repeated PowerShell spawns and extra model turns.
+- Keep outputs under Antigravity's 10 KB inline cutoff: prefer `run_batch` (8.8 KB cap), pass `compact: true` for repetitive build/test logs, and drill cached web pages with `fetch --query`/`--find`/`--section`/`--lines`.
+- Keep mutating, destructive, or system-level actions (installing dependencies, modifying system settings, deleting files, or running untrusted commands) on Antigravity's native sandboxed terminal unless the user asks otherwise.
+"#;
+
+/// 支持通过 `--agent` 精确筛选安装的客户端规范 ID 列表。
+const SUPPORTED_AGENT_IDS: &[&str] = &[
+    "antigravity",
+    "claude-code",
+    "claude-desktop",
+    "cursor",
+    "windsurf",
+    "codex",
+    "zcode",
+    "dsh",
+    "grok",
+    "hermes",
+    "opencode",
+    "muse",
+];
+
+/// 将用户传入的 `--agent` 名称（含常见简写）规范化为内部客户端 ID。
+///
+/// 若包含未知 ID，立即返回包含全部支持 ID 的清晰错误，避免静默忽略导致误操作。
+fn normalize_agent_filters(agents: &[String]) -> Result<Vec<&'static str>, String> {
+    let mut normalized: Vec<&'static str> = Vec::new();
+    for raw in agents {
+        let key = raw.trim().to_ascii_lowercase();
+        let canonical = match key.as_str() {
+            "antigravity" | "agy" => Some("antigravity"),
+            "claude-code" | "claude_code" | "claudecode" => Some("claude-code"),
+            "claude-desktop" | "claude_desktop" => Some("claude-desktop"),
+            "cursor" => Some("cursor"),
+            "windsurf" => Some("windsurf"),
+            "codex" | "codex-cli" => Some("codex"),
+            "zcode" => Some("zcode"),
+            "dsh" => Some("dsh"),
+            "grok" => Some("grok"),
+            "hermes" => Some("hermes"),
+            "opencode" => Some("opencode"),
+            "muse" => Some("muse"),
+            _ => None,
+        };
+        let Some(id) = canonical else {
+            return Err(format!(
+                "unsupported --agent '{raw}' (expected one of: {})",
+                SUPPORTED_AGENT_IDS.join(", ")
+            ));
+        };
+        if !normalized.contains(&id) {
+            normalized.push(id);
+        }
+    }
+    Ok(normalized)
+}
+
+/// 判断给定客户端 ID 是否在本次 `--agent` 筛选集合内（空筛选表示匹配全部客户端）。
+fn agent_selected(selected: &[&'static str], id: &str) -> bool {
+    selected.is_empty() || selected.contains(&id)
+}
+
 const RULE_BLOCK_START: &str = "<!-- fastsh:start -->";
 const RULE_BLOCK_END: &str = "<!-- fastsh:end -->";
 const DSH_MCP_START: &str = "# fastsh:start";
@@ -609,18 +686,28 @@ pub fn inspect_agent_status() -> Vec<AgentStatus> {
 
 enum RuleTarget {
     OwnedFile {
+        agent_id: &'static str,
         path: PathBuf,
         content: &'static str,
         detected: bool,
     },
     MarkedBlock {
+        agent_id: &'static str,
         path: PathBuf,
         content: &'static str,
         detected: bool,
     },
 }
 
-fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTarget> {
+impl RuleTarget {
+    fn agent_id(&self) -> &'static str {
+        match self {
+            RuleTarget::OwnedFile { agent_id, .. } | RuleTarget::MarkedBlock { agent_id, .. } => agent_id,
+        }
+    }
+}
+
+fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget], soft_rules: bool) -> Vec<RuleTarget> {
     let claude_detected = homes.user_profile.join(".claude.json").is_file()
         || homes.user_profile.join(".claude").is_dir();
     let gemini_dir = homes.user_profile.join(".gemini");
@@ -638,45 +725,69 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTa
         || opencode_dir.join("opencode.json").is_file()
         || opencode_dir.is_dir();
 
+    let generic_rule = if soft_rules {
+        SOFT_AGENT_RULE_CONTENT
+    } else {
+        AGENT_RULE_CONTENT
+    };
+    let agy_rule = if soft_rules {
+        AGY_SOFT_RULE_CONTENT
+    } else {
+        AGY_ALWAYS_ON_RULE_CONTENT
+    };
+    let dsh_rule = if soft_rules {
+        SOFT_AGENT_RULE_CONTENT
+    } else {
+        DSH_RULE_CONTENT
+    };
+
     vec![
         RuleTarget::OwnedFile {
+            agent_id: "claude-code",
             path: homes.user_profile.join(".claude").join("rules").join("fastsh.md"),
-            content: AGENT_RULE_CONTENT,
+            content: generic_rule,
             detected: claude_detected,
         },
         RuleTarget::OwnedFile {
+            agent_id: "antigravity",
             path: gemini_dir.join("config").join("rules").join("fastsh.md"),
-            content: AGY_ALWAYS_ON_RULE_CONTENT,
+            content: agy_rule,
             detected: gemini_dir.is_dir(),
         },
         RuleTarget::OwnedFile {
+            agent_id: "antigravity",
             path: agy_ide_dir.join("global_workflows").join("fastsh.md"),
-            content: AGENT_RULE_CONTENT,
+            content: generic_rule,
             detected: agy_ide_dir.is_dir(),
         },
         RuleTarget::MarkedBlock {
+            agent_id: "zcode",
             path: zcode_dir.join("AGENTS.md"),
-            content: AGENT_RULE_CONTENT,
+            content: generic_rule,
             detected: zcode_dir.join("cli").join("config.json").is_file() || zcode_dir.is_dir(),
         },
         RuleTarget::MarkedBlock {
+            agent_id: "dsh",
             path: dsh_dir.join("AGENTS.md"),
-            content: DSH_RULE_CONTENT,
+            content: dsh_rule,
             detected: dsh_detected,
         },
         RuleTarget::MarkedBlock {
+            agent_id: "grok",
             path: grok_dir.join("AGENTS.md"),
-            content: AGENT_RULE_CONTENT,
+            content: generic_rule,
             detected: grok_detected,
         },
         RuleTarget::MarkedBlock {
+            agent_id: "hermes",
             path: hermes_dir.join("SOUL.md"),
-            content: AGENT_RULE_CONTENT,
+            content: generic_rule,
             detected: hermes_detected,
         },
         RuleTarget::MarkedBlock {
+            agent_id: "opencode",
             path: opencode_dir.join("AGENTS.md"),
-            content: AGENT_RULE_CONTENT,
+            content: generic_rule,
             detected: opencode_detected,
         },
     ]
@@ -684,14 +795,24 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTa
 
 enum HookTarget {
     Json {
+        agent_id: &'static str,
         path: PathBuf,
         kind: JsonHookKind,
         detected: bool,
     },
     DshGuard {
+        agent_id: &'static str,
         cordis_path: PathBuf,
         detected: bool,
     },
+}
+
+impl HookTarget {
+    fn agent_id(&self) -> &'static str {
+        match self {
+            HookTarget::Json { agent_id, .. } | HookTarget::DshGuard { agent_id, .. } => agent_id,
+        }
+    }
 }
 
 fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<HookTarget> {
@@ -703,16 +824,19 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<HookTa
 
     let mut hooks = vec![
         HookTarget::Json {
+            agent_id: "antigravity",
             path: gemini_dir.join("config").join("hooks.json"),
             kind: JsonHookKind::Antigravity,
             detected: gemini_dir.is_dir(),
         },
         HookTarget::Json {
+            agent_id: "claude-code",
             path: homes.user_profile.join(".claude").join("settings.json"),
             kind: JsonHookKind::ClaudeCode,
             detected: claude_detected,
         },
         HookTarget::Json {
+            agent_id: "zcode",
             path: zcode_cfg.clone(),
             kind: JsonHookKind::Zcode,
             detected: zcode_cfg.is_file() || zcode_dir.is_dir(),
@@ -725,6 +849,7 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<HookTa
             .iter()
             .any(|t| t.detected && t.config_path == cordis_path);
         hooks.push(HookTarget::DshGuard {
+            agent_id: "dsh",
             cordis_path,
             detected,
         });
@@ -732,20 +857,49 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<HookTa
     hooks
 }
 
+/// `fastsh install` 的完整配置选项，支持按客户端精准安装、温和规则模式及就地注册。
+#[derive(Debug, Clone, Default)]
+pub struct InstallOptions<'a> {
+    pub dry_run: bool,
+    pub root: Option<&'a str>,
+    pub with_rules: bool,
+    pub no_hooks: bool,
+    /// 启用温和只读优先规则，自动隐含写入规则并跳过 `PreToolUse` 强制拦截钩子。
+    pub soft_rules: bool,
+    /// 仅安装指定的客户端 ID 列表；为空时自动配置本机全部已检测客户端。
+    pub agents: &'a [String],
+    /// 直接注册当前可执行文件路径，不复制到 `%LOCALAPPDATA%\fastsh\` 也不创建开始菜单快捷方式。
+    pub in_place: bool,
+}
+
 #[allow(dead_code)]
 pub fn run_install(dry_run: bool, root: Option<&str>) -> Result<String, String> {
     run_install_opts(dry_run, root, false, false)
 }
 
+#[allow(dead_code)]
 pub fn run_install_opts(
     dry_run: bool,
     root: Option<&str>,
     with_rules: bool,
     no_hooks: bool,
 ) -> Result<String, String> {
+    run_install_cli_opts(&InstallOptions {
+        dry_run,
+        root,
+        with_rules,
+        no_hooks,
+        soft_rules: false,
+        agents: &[],
+        in_place: false,
+    })
+}
+
+/// CLI `install` 子命令入口：解析环境路径与 `--root` 后执行完整安装流程。
+pub fn run_install_cli_opts(opts: &InstallOptions<'_>) -> Result<String, String> {
     let homes = HomePaths::from_env()?;
     let current_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-    let resolved_root = match root {
+    let resolved_root = match opts.root {
         Some(r) => Some(
             crate::shell::resolve_root_dir(r)
                 .map_err(|e| format!("invalid --root '{r}': {e}"))?
@@ -754,14 +908,16 @@ pub fn run_install_opts(
         ),
         None => None,
     };
-    run_install_with_opts(
-        &homes,
-        &current_exe,
-        dry_run,
-        resolved_root.as_deref(),
-        with_rules,
-        no_hooks,
-    )
+    let resolved_opts = InstallOptions {
+        dry_run: opts.dry_run,
+        root: resolved_root.as_deref(),
+        with_rules: opts.with_rules,
+        no_hooks: opts.no_hooks,
+        soft_rules: opts.soft_rules,
+        agents: opts.agents,
+        in_place: opts.in_place,
+    };
+    run_install_with_options(&homes, &current_exe, &resolved_opts)
 }
 
 pub fn run_uninstall(dry_run: bool) -> Result<String, String> {
@@ -787,16 +943,47 @@ pub fn run_install_with_opts(
     with_rules: bool,
     no_hooks: bool,
 ) -> Result<String, String> {
-    let start = Instant::now();
-    let target_exe = homes.local_appdata.join("fastsh").join("fastsh.exe");
+    run_install_with_options(
+        homes,
+        source_exe,
+        &InstallOptions {
+            dry_run,
+            root,
+            with_rules,
+            no_hooks,
+            soft_rules: false,
+            agents: &[],
+            in_place: false,
+        },
+    )
+}
 
-    let same_exe = match (
-        crate::shell::canonicalize_clean(source_exe),
-        crate::shell::canonicalize_clean(&target_exe),
-    ) {
-        (Ok(a), Ok(b)) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
-        _ => false,
+/// 按给定路径与 `InstallOptions` 执行可测试的安装流程。
+pub fn run_install_with_options(
+    homes: &HomePaths,
+    source_exe: &Path,
+    opts: &InstallOptions<'_>,
+) -> Result<String, String> {
+    let start = Instant::now();
+    let selected_agents = normalize_agent_filters(opts.agents)?;
+    let dry_run = opts.dry_run;
+    let with_rules = opts.with_rules || opts.soft_rules;
+    let no_hooks = opts.no_hooks || opts.soft_rules;
+
+    let target_exe = if opts.in_place {
+        crate::shell::canonicalize_clean(source_exe).unwrap_or_else(|_| source_exe.to_path_buf())
+    } else {
+        homes.local_appdata.join("fastsh").join("fastsh.exe")
     };
+
+    let same_exe = opts.in_place
+        || match (
+            crate::shell::canonicalize_clean(source_exe),
+            crate::shell::canonicalize_clean(&target_exe),
+        ) {
+            (Ok(a), Ok(b)) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+            _ => false,
+        };
 
     let mut out = String::new();
     if dry_run {
@@ -806,40 +993,44 @@ pub fn run_install_with_opts(
     }
     out.push_str("==============\n");
 
-    if same_exe {
-        out.push_str(&format!("Binary: {} (already installed here)\n", target_exe.display()));
-    } else if dry_run {
-        out.push_str(&format!(
-            "Binary: would copy {} -> {}\n",
-            source_exe.display(),
-            target_exe.display()
-        ));
+    if opts.in_place {
+        out.push_str(&format!("Binary: {} (in-place, no copy)\n\n", target_exe.display()));
     } else {
-        install_binary(source_exe, &target_exe)?;
-        out.push_str(&format!("Binary: installed -> {}\n", target_exe.display()));
-    }
+        if same_exe {
+            out.push_str(&format!("Binary: {} (already installed here)\n", target_exe.display()));
+        } else if dry_run {
+            out.push_str(&format!(
+                "Binary: would copy {} -> {}\n",
+                source_exe.display(),
+                target_exe.display()
+            ));
+        } else {
+            install_binary(source_exe, &target_exe)?;
+            out.push_str(&format!("Binary: installed -> {}\n", target_exe.display()));
+        }
 
-    let shortcut_path = start_menu_shortcut_path(homes);
-    if dry_run {
-        out.push_str(&format!(
-            "Start Menu: would create {}\n\n",
-            shortcut_path.display()
-        ));
-    } else {
-        match create_start_menu_shortcut(&shortcut_path, &target_exe) {
-            Ok(()) => out.push_str(&format!(
-                "Start Menu: created -> {} (searchable in Windows Start)\n\n",
+        let shortcut_path = start_menu_shortcut_path(homes);
+        if dry_run {
+            out.push_str(&format!(
+                "Start Menu: would create {}\n\n",
                 shortcut_path.display()
-            )),
-            Err(e) => out.push_str(&format!(
-                "Start Menu: warning ({}): {e}\n\n",
-                shortcut_path.display()
-            )),
+            ));
+        } else {
+            match create_start_menu_shortcut(&shortcut_path, &target_exe) {
+                Ok(()) => out.push_str(&format!(
+                    "Start Menu: created -> {} (searchable in Windows Start)\n\n",
+                    shortcut_path.display()
+                )),
+                Err(e) => out.push_str(&format!(
+                    "Start Menu: warning ({}): {e}\n\n",
+                    shortcut_path.display()
+                )),
+            }
         }
     }
 
     let mut args = vec!["mcp".to_string()];
-    if let Some(r) = root {
+    if let Some(r) = opts.root {
         args.push("--root".to_string());
         args.push(r.to_string());
     }
@@ -849,6 +1040,9 @@ pub fn run_install_with_opts(
     out.push_str("Agents:\n");
 
     for t in &targets {
+        if !agent_selected(&selected_agents, t.id) {
+            continue;
+        }
         if !t.detected {
             out.push_str(&format!("  - {:<15} not detected ({})\n", t.name, t.config_path.display()));
             continue;
@@ -909,11 +1103,14 @@ pub fn run_install_with_opts(
         out.push_str("\nNo supported AI agent config directories detected.\n");
     }
     if with_rules {
-        let rules = detect_rule_targets(homes, &targets);
+        let rules = detect_rule_targets(homes, &targets, opts.soft_rules);
         out.push_str("\nAgent Rules:\n");
         for r in &rules {
+            if !agent_selected(&selected_agents, r.agent_id()) {
+                continue;
+            }
             match r {
-                RuleTarget::OwnedFile { path, content, detected: true } => {
+                RuleTarget::OwnedFile { path, content, detected: true, .. } => {
                     if dry_run {
                         out.push_str(&format!("  ✔ would write {}\n", path.display()));
                     } else {
@@ -923,7 +1120,7 @@ pub fn run_install_with_opts(
                         }
                     }
                 }
-                RuleTarget::MarkedBlock { path, content, detected: true } => {
+                RuleTarget::MarkedBlock { path, content, detected: true, .. } => {
                     if dry_run {
                         out.push_str(&format!("  ✔ would update {}\n", path.display()));
                     } else {
@@ -946,7 +1143,10 @@ pub fn run_install_with_opts(
             }
         }
 
-        let hook_targets = detect_hook_targets(homes, &targets);
+        let hook_targets: Vec<HookTarget> = detect_hook_targets(homes, &targets)
+            .into_iter()
+            .filter(|h| agent_selected(&selected_agents, h.agent_id()))
+            .collect();
         if !no_hooks
             && hook_targets.iter().any(|h| match h {
                 HookTarget::Json { detected, .. } | HookTarget::DshGuard { detected, .. } => *detected,
@@ -955,7 +1155,7 @@ pub fn run_install_with_opts(
             out.push_str("\nEnforcement Hooks:\n");
             for h in &hook_targets {
                 match h {
-                    HookTarget::Json { path, kind, detected: true } => {
+                    HookTarget::Json { path, kind, detected: true, .. } => {
                         if dry_run {
                             out.push_str(&format!("  ✔ would update {}\n", path.display()));
                         } else {
@@ -968,7 +1168,7 @@ pub fn run_install_with_opts(
                             }
                         }
                     }
-                    HookTarget::DshGuard { cordis_path, detected: true } => {
+                    HookTarget::DshGuard { cordis_path, detected: true, .. } => {
                         let guard_file = dsh_guard_path(cordis_path);
                         if dry_run {
                             out.push_str(&format!(
@@ -1066,7 +1266,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         }
     }
 
-    let active_rules: Vec<RuleTarget> = detect_rule_targets(homes, &targets)
+    let active_rules: Vec<RuleTarget> = detect_rule_targets(homes, &targets, false)
         .into_iter()
         .filter(|r| match r {
             RuleTarget::OwnedFile { path, .. } => path.is_file(),
@@ -3643,5 +3843,71 @@ model:
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&base2);
+    }
+
+    #[test]
+    fn install_agent_filter_soft_rules_and_in_place_mode() {
+        let (base, homes) = temp_homes("agent_filter_soft_rules");
+        let exe = base.join("custom_dir").join("fastsh.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"MZ-test").unwrap();
+
+        // 同时构造 Antigravity 与 Claude Code 两个已检测客户端环境
+        let agy_cfg = homes.user_profile.join(".gemini").join("config").join("mcp_config.json");
+        fs::create_dir_all(agy_cfg.parent().unwrap()).unwrap();
+        fs::write(&agy_cfg, r#"{"mcpServers":{"existing":{"url":"http://127.0.0.1:8000"}}}"#).unwrap();
+
+        let claude_cfg = homes.user_profile.join(".claude.json");
+        fs::write(&claude_cfg, r#"{"mcpServers":{}}"#).unwrap();
+
+        // 仅针对 antigravity 启用 --soft-rules + --in-place
+        let agents = vec!["agy".to_string()];
+        let out = run_install_with_options(
+            &homes,
+            &exe,
+            &InstallOptions {
+                dry_run: false,
+                root: None,
+                with_rules: false,
+                no_hooks: false,
+                soft_rules: true,
+                agents: &agents,
+                in_place: true,
+            },
+        )
+        .unwrap();
+
+        assert!(out.contains("in-place, no copy"), "out: {out}");
+        assert!(!homes.local_appdata.join("fastsh").join("fastsh.exe").exists());
+
+        // Antigravity 应写入指向就地 exe 的配置及温和规则，且不生成 hooks.json
+        let agy_val: Value = serde_json::from_str(&fs::read_to_string(&agy_cfg).unwrap()).unwrap();
+        let cmd_str = agy_val["mcpServers"]["fastsh"]["command"].as_str().unwrap();
+        assert!(cmd_str.ends_with(r"custom_dir\fastsh.exe"), "cmd: {cmd_str}");
+        let agy_rule = homes.user_profile.join(".gemini").join("config").join("rules").join("fastsh.md");
+        let rule_body = fs::read_to_string(&agy_rule).unwrap();
+        assert!(rule_body.contains("Read-Only First"), "rule: {rule_body}");
+        assert!(rule_body.contains("10 KB"), "rule: {rule_body}");
+        assert!(!homes.user_profile.join(".gemini").join("config").join("hooks.json").exists());
+
+        // 未被选中的 Claude Code 配置与规则必须原封不动
+        let claude_val: Value = serde_json::from_str(&fs::read_to_string(&claude_cfg).unwrap()).unwrap();
+        assert!(claude_val["mcpServers"].get("fastsh").is_none());
+        assert!(!homes.user_profile.join(".claude").join("rules").join("fastsh.md").exists());
+
+        // 未知 --agent ID 应显式报错
+        let bad = vec!["unknown-agent".to_string()];
+        let err = run_install_with_options(
+            &homes,
+            &exe,
+            &InstallOptions {
+                agents: &bad,
+                ..InstallOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("unsupported --agent"), "err: {err}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

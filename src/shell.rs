@@ -4265,8 +4265,51 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
         i += 1;
     }
 
+    // 判定是否应把位置参数全部视为搜索目录而非 `<pattern> [paths...]`：
+    // 1. 当未显式开启 `--glob`/`--fixed-strings`/`--full-path`，且传入 >= 2 个位置参数、首参数不含正则元字符、
+    //    且全部参数均解析为当前允许范围内的真实目录时（如 `fd -t f src docs`），按多目录列举处理；
+    // 2. 当仅传入 1 个位置参数且带 `-e`/`-t` 过滤条件、且该参数为 `.` 或含路径分隔符的真实目录时
+    //    （如 `fd -e rs crates/` 或 `fd -t f ./src`），同样直接作为根目录处理，保留标准 `fd main src` 正则语义。
+    let looks_like_regex_pattern = |s: &str| -> bool {
+        s.bytes()
+            .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'(' | b')' | b'|' | b'^' | b'$' | b'+'))
+    };
+    let looks_like_explicit_dir_arg = |s: &str| -> bool {
+        s == "."
+            || s == ".."
+            || s.contains('/')
+            || s.contains('\\')
+            || (s.len() >= 2 && s.as_bytes()[1] == b':')
+    };
+
     let (pattern_opt, roots): (Option<String>, Vec<PathBuf>) = if positional.is_empty() {
         (None, vec![ctx.resolve_path(cwd, ".", PathAccess::Read)?])
+    } else if !glob_mode
+        && !fixed_strings
+        && !full_path
+        && positional.len() >= 2
+        && !looks_like_regex_pattern(&positional[0])
+        && positional
+            .iter()
+            .all(|p| ctx.resolve_path(cwd, p, PathAccess::Read).is_ok_and(|rp| rp.is_dir()))
+    {
+        let resolved_roots = positional
+            .into_iter()
+            .map(|p| ctx.resolve_path(cwd, &p, PathAccess::Read))
+            .collect::<Result<Vec<_>, _>>()?;
+        (None, resolved_roots)
+    } else if !glob_mode
+        && !fixed_strings
+        && !full_path
+        && positional.len() == 1
+        && (!exts.is_empty() || !types.is_empty())
+        && looks_like_explicit_dir_arg(&positional[0])
+        && ctx
+            .resolve_path(cwd, &positional[0], PathAccess::Read)
+            .is_ok_and(|rp| rp.is_dir())
+    {
+        let only_root = ctx.resolve_path(cwd, &positional[0], PathAccess::Read)?;
+        (None, vec![only_root])
     } else {
         let mut iter = positional.into_iter();
         let pat = iter.next().unwrap();
@@ -9144,6 +9187,51 @@ mod tests {
             .unwrap();
         assert_eq!(r_after.exit_code, 0, "stderr: {}", r_after.stderr);
         assert!(r_after.stdout.contains("確定申告ライン"), "stdout: {}", r_after.stdout);
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn fd_handles_multiple_directory_roots_and_preserves_pattern_matching() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh-fd-multi-dir-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(base.join("docs")).unwrap();
+        fs::write(base.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(base.join("src/lib.rs"), "pub fn lib() {}\n").unwrap();
+        fs::write(base.join("docs/guide.md"), "# Guide\n").unwrap();
+
+        let cwd_str = base.to_string_lossy().to_string();
+
+        // 多目录位置参数：应枚举 src 与 docs 两个目录下的全部文件，而非把 src 当成正则
+        let multi = run_command("fd -t f src docs", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(multi.exit_code, 0, "stderr: {}", multi.stderr);
+        assert!(multi.stdout.contains("main.rs"), "stdout: {}", multi.stdout);
+        assert!(multi.stdout.contains("lib.rs"), "stdout: {}", multi.stdout);
+        assert!(multi.stdout.contains("guide.md"), "stdout: {}", multi.stdout);
+
+        // 带路径分隔符的单目录配合过滤参数：应直接遍历该目录
+        let single_dir = run_command("fd -e rs src/", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(single_dir.exit_code, 0, "stderr: {}", single_dir.stderr);
+        assert!(single_dir.stdout.contains("main.rs"), "stdout: {}", single_dir.stdout);
+        assert!(single_dir.stdout.contains("lib.rs"), "stdout: {}", single_dir.stdout);
+        assert!(!single_dir.stdout.contains("guide.md"), "stdout: {}", single_dir.stdout);
+
+        // 标准 `<pattern> <path>` 语法保持不变
+        let pat_search = run_command("fd main src", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(pat_search.exit_code, 0, "stderr: {}", pat_search.stderr);
+        assert!(pat_search.stdout.contains("main.rs"), "stdout: {}", pat_search.stdout);
+        assert!(!pat_search.stdout.contains("lib.rs"), "stdout: {}", pat_search.stdout);
 
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);

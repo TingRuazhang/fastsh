@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, WaitTimeoutResult};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -101,6 +101,8 @@ struct Session {
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, Session>>,
     next_id: AtomicU64,
+    /// 当前会话管理器使用的默认输出字节上限，可在 MCP 握手识别宿主后按客户端动态收紧。
+    default_max_output_bytes: AtomicUsize,
 }
 
 impl Default for SessionManager {
@@ -114,7 +116,22 @@ impl SessionManager {
         Self {
             sessions: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            default_max_output_bytes: AtomicUsize::new(output::configured_max_output_bytes(
+                output::DEFAULT_RUN_MAX_OUTPUT_BYTES,
+            )),
         }
+    }
+
+    /// 按已识别的 MCP 宿主客户端更新默认输出字节上限（例如 Antigravity 自动收紧至 8.8 KB）。
+    pub fn set_default_max_output_bytes(&self, max_bytes: usize) {
+        self.default_max_output_bytes
+            .store(max_bytes, Ordering::Relaxed);
+    }
+
+    /// 返回当前生效的会话输出字节上限；环境变量 `FASTSH_MAX_OUTPUT_BYTES` 始终具备最高优先级。
+    fn effective_max_output_bytes(&self) -> usize {
+        let base = self.default_max_output_bytes.load(Ordering::Relaxed);
+        output::configured_max_output_bytes(base)
     }
 
     #[allow(dead_code)]
@@ -233,7 +250,7 @@ impl SessionManager {
         };
         let header = format!("session {id} started (pid {pid})\n");
         let footer = format!("[{ms}ms · session {id} · {status}]");
-        let max_bytes = output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES);
+        let max_bytes = self.effective_max_output_bytes();
         let clean = if max_bytes == 0 {
             initial_output
         } else {
@@ -293,7 +310,7 @@ impl SessionManager {
             _ => "running".to_string(),
         };
         let footer = format!("[{ms}ms · session {id} · {status}]");
-        let max_bytes = output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES);
+        let max_bytes = self.effective_max_output_bytes();
         let clean = if max_bytes == 0 {
             text
         } else {
@@ -370,7 +387,7 @@ impl SessionManager {
             _ => "running".to_string(),
         };
         let footer = format!("[{ms}ms · session {id} · {status}]");
-        let max_bytes = output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES);
+        let max_bytes = self.effective_max_output_bytes();
         let clean = if max_bytes == 0 {
             text
         } else {
@@ -417,7 +434,7 @@ impl SessionManager {
         };
         let ms = t0.elapsed().as_millis();
         let footer = format!("session {id} (pid {pid}) killed\n[{ms}ms · session {id} killed]");
-        let max_bytes = output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES);
+        let max_bytes = self.effective_max_output_bytes();
         let clean_tail = if max_bytes == 0 {
             tail
         } else {

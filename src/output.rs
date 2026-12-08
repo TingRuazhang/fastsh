@@ -7,6 +7,8 @@ use crate::shell::{BatchJob, BatchOutput, RunOutput, SourceRef};
 use crate::web;
 
 pub const DEFAULT_RUN_MAX_OUTPUT_BYTES: usize = 16_384;
+/// Antigravity 宿主单次内联上限约 10 KB，默认预算收紧为 8.8 KB 以避免频繁落盘触发二次读取。
+pub const DEFAULT_ANTIGRAVITY_RUN_MAX_OUTPUT_BYTES: usize = 8_800;
 pub const DEFAULT_BATCH_MAX_OUTPUT_BYTES: usize = 8_800;
 const MAX_CMD_HEADER_CHARS: usize = 72;
 const COMPACT_CMD_HEADER_CHARS: usize = 28;
@@ -18,6 +20,30 @@ pub fn configured_max_output_bytes(default_bytes: usize) -> usize {
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(default_bytes)
+}
+
+/// 按宿主客户端特性与环境变量覆写规则，计算单条命令的默认输出字节上限。
+///
+/// 当用户显式设置 `FASTSH_MAX_OUTPUT_BYTES` 时以环境变量为准；否则针对
+/// `antigravity` 客户端自动采用 8.8 KB 预算，避开宿主 10 KB 内联落盘阈值。
+pub(crate) fn default_run_max_output_bytes_with_env(
+    client: &str,
+    env_override: Option<&str>,
+) -> usize {
+    if let Some(parsed) = env_override.and_then(|v| v.trim().parse::<usize>().ok()) {
+        return parsed;
+    }
+    if client.eq_ignore_ascii_case("antigravity") {
+        DEFAULT_ANTIGRAVITY_RUN_MAX_OUTPUT_BYTES
+    } else {
+        DEFAULT_RUN_MAX_OUTPUT_BYTES
+    }
+}
+
+/// 返回指定 MCP 客户端在单条命令或会话读取中应使用的默认最大输出字节数。
+pub fn default_run_max_output_bytes_for_client(client: &str) -> usize {
+    let env_val = std::env::var("FASTSH_MAX_OUTPUT_BYTES").ok();
+    default_run_max_output_bytes_with_env(client, env_val.as_deref())
 }
 
 pub fn save_overflow_file(text: &str) -> Result<PathBuf, std::io::Error> {
@@ -1130,5 +1156,31 @@ mod tests {
         // Very tight budget where remaining share can hit 0: must never emit full untruncated bodies.
         let rendered = format_budgeted_batch(&batch, &jobs, 160, false);
         assert!(rendered.len() <= 160, "rendered len {}", rendered.len());
+    }
+
+    #[test]
+    fn client_default_run_budget_adapts_for_antigravity_and_respects_env_override() {
+        assert_eq!(
+            default_run_max_output_bytes_with_env("antigravity", None),
+            DEFAULT_ANTIGRAVITY_RUN_MAX_OUTPUT_BYTES
+        );
+        assert_eq!(
+            default_run_max_output_bytes_with_env("claude-code", None),
+            DEFAULT_RUN_MAX_OUTPUT_BYTES
+        );
+        // 显式环境变量覆盖必须优先于客户端默认预算（包括传 0 关闭限制）
+        assert_eq!(
+            default_run_max_output_bytes_with_env("antigravity", Some("24576")),
+            24_576
+        );
+        assert_eq!(
+            default_run_max_output_bytes_with_env("antigravity", Some("0")),
+            0
+        );
+        // 非法环境变量值回退到客户端默认预算
+        assert_eq!(
+            default_run_max_output_bytes_with_env("antigravity", Some("not-a-num")),
+            DEFAULT_ANTIGRAVITY_RUN_MAX_OUTPUT_BYTES
+        );
     }
 }

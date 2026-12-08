@@ -1250,13 +1250,73 @@ fn strip_rust_visibility(s: &str) -> &str {
     s
 }
 
+/// 判断扩展名是否属于 Markdown 文档类型。
+fn is_markdown_ext(ext: &str) -> bool {
+    matches!(ext, "md" | "mdx" | "markdown")
+}
+
+/// 判断单行是否为有效的 Markdown ATX 标题（1~6 个 `#` 后接空白且含非空标题文字）。
+fn is_markdown_heading(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let indent = line.len() - trimmed.len();
+    if indent > 3 {
+        return false;
+    }
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return false;
+    }
+    let rest = &trimmed[hashes..];
+    // CommonMark 要求 `#` 后必须紧跟空白（避免把 `#tag` 或注释误判为标题）且标题内容非空
+    matches!(rest.as_bytes().first(), Some(b' ' | b'\t')) && !rest.trim().trim_end_matches('#').trim().is_empty()
+}
+
+/// 解析 Markdown 围栏代码块的起止标记（反引号 ```` ``` ```` 或波浪线 `~~~`）。
+///
+/// 返回 `(围栏字符, 围栏长度, 信息串)`，用于跳过代码块内部的 `#` 注释行。
+fn parse_markdown_fence(line: &str) -> Option<(u8, usize, &str)> {
+    let trimmed = line.trim_start();
+    let indent = line.len() - trimmed.len();
+    if indent > 3 {
+        return None;
+    }
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|&b| b == first).count();
+    if count < 3 {
+        return None;
+    }
+    let info = trimmed[count..].trim();
+    Some((first, count, info))
+}
+
+/// 判断单行是否为 TOML 表头或数组表头（如 `[package]`、`[[bin]]`）。
+fn is_toml_section_line(trimmed: &str) -> bool {
+    let no_comment = trimmed.split('#').next().unwrap_or("").trim();
+    if no_comment.starts_with("[[") && no_comment.ends_with("]]") && no_comment.len() > 4 {
+        return !no_comment[2..no_comment.len() - 2].trim().is_empty();
+    }
+    if no_comment.starts_with('[') && no_comment.ends_with(']') && no_comment.len() > 2 {
+        let inner = no_comment[1..no_comment.len() - 1].trim();
+        // 排除内联数组或键值对（表头不应包含 `=`）
+        return !inner.is_empty() && !inner.contains('=') && !inner.starts_with('[');
+    }
+    false
+}
+
 pub(crate) fn is_outline_line(ext: &str, line: &str) -> bool {
+    if is_markdown_ext(ext) {
+        return is_markdown_heading(line);
+    }
     let trimmed = line.trim_start();
     if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
         return false;
     }
     let indent = line.len() - trimmed.len();
     match ext {
+        "toml" => indent == 0 && is_toml_section_line(trimmed),
         "rs" => {
             if indent > 4 {
                 return false;
@@ -1453,7 +1513,32 @@ pub(crate) fn run_outline_sync(
         }
         let text = String::from_utf8_lossy(&bytes);
         let disp = format_path_display(cwd, &file);
+        let is_md = is_markdown_ext(&ext);
+        // 处理 Markdown 时跟踪围栏代码块状态，防止代码块内的 `#` 注释被误提取为章节标题
+        let mut active_fence: Option<(u8, usize)> = None;
         for (idx, line) in text.lines().enumerate() {
+            if is_md {
+                if let Some((ch, len, info)) = parse_markdown_fence(line) {
+                    match active_fence {
+                        None => {
+                            // 反引号围栏的信息串中按 CommonMark 规范不能再含反引号
+                            if ch == b'~' || !info.contains('`') {
+                                active_fence = Some((ch, len));
+                            }
+                            continue;
+                        }
+                        Some((open_ch, open_len)) => {
+                            if ch == open_ch && len >= open_len && info.is_empty() {
+                                active_fence = None;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if active_fence.is_some() {
+                    continue;
+                }
+            }
             if is_outline_line(&ext, line) {
                 let sig = line.trim_end().trim_end_matches('{').trim_end();
                 let _ = writeln!(out, "{disp}:{}: {sig}", idx + 1);
@@ -1708,6 +1793,51 @@ mod tests {
         assert!(is_outline_line("rs", "unsafe fn danger() {}"));
         assert!(is_outline_line("rs", "const fn cval() -> usize { 1 }"));
         assert!(!is_outline_line("rs", "pub(crate) use foo::bar;"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn outline_extracts_markdown_headings_skipping_fences_and_toml_sections() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh-outline-md-toml-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        fs::write(
+            base.join("README.md"),
+            "# 项目总览\n\n介绍文本。\n\n```python\n# 这条代码块注释不应作为标题\ndef foo(): pass\n```\n\n## 二、架构设计\n~~~bash\n## 波浪线代码块内的注释同样忽略\n~~~\n### 2.1 协议细节\n#tag_without_space\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("Cargo.toml"),
+            "# 注释行\n[package]\nname = \"demo\"\n\n[workspace.dependencies]\nserde = \"1\"\n\n[[bin]]\nname = \"demo\"\n",
+        )
+        .unwrap();
+
+        let ctx = ExecCtx {
+            stats: Arc::new(crate::shell::ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+
+        let (mc, mout, merr) = run_outline_sync(&["README.md".into()], &base, &ctx);
+        assert_eq!(mc, 0, "err: {merr}");
+        assert!(mout.contains("README.md:1: # 项目总览"), "mout: {mout}");
+        assert!(mout.contains("README.md:10: ## 二、架构设计"), "mout: {mout}");
+        assert!(mout.contains("README.md:14: ### 2.1 协议细节"), "mout: {mout}");
+        assert!(!mout.contains("这条代码块注释不应作为标题"), "mout: {mout}");
+        assert!(!mout.contains("波浪线代码块内的注释同样忽略"), "mout: {mout}");
+        assert!(!mout.contains("#tag_without_space"), "mout: {mout}");
+
+        let (tc, tout, terr) = run_outline_sync(&["Cargo.toml".into()], &base, &ctx);
+        assert_eq!(tc, 0, "err: {terr}");
+        assert!(tout.contains("Cargo.toml:2: [package]"), "tout: {tout}");
+        assert!(tout.contains("Cargo.toml:5: [workspace.dependencies]"), "tout: {tout}");
+        assert!(tout.contains("Cargo.toml:8: [[bin]]"), "tout: {tout}");
 
         let _ = fs::remove_dir_all(&base);
     }

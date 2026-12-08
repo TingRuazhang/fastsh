@@ -456,10 +456,12 @@ pub fn sanitize_project(cwd: Option<&str>) -> String {
         return "workspace".to_string();
     }
 
+    // 保留 Unicode 字母数字（含中文项目目录名）与基础标识符符号，仅剔除路径分隔符、空白及控制字符，
+    // 在不泄露父路径隐私的前提下避免把中文目录名错误清洗成下划线。
     let cleaned: String = leaf
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+            if (!c.is_control() && c.is_alphanumeric()) || matches!(c, '.' | '_' | '-') {
                 c
             } else {
                 '_'
@@ -471,6 +473,42 @@ pub fn sanitize_project(cwd: Option<&str>) -> String {
         "workspace".to_string()
     } else {
         cleaned
+    }
+}
+
+/// 估算字符串在等宽终端中的显示列宽，用于中英文混排表格对齐。
+///
+/// 常见东亚宽字符（中文、日文假名、韩文及全角符号）按 2 列计，其余按 1 列计。
+fn approx_display_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| {
+            let code = c as u32;
+            let is_wide = (0x1100..=0x115F).contains(&code)
+                || (0x2E80..=0xA4CF).contains(&code)
+                || (0xAC00..=0xD7A3).contains(&code)
+                || (0xF900..=0xFAFF).contains(&code)
+                || (0xFE10..=0xFE19).contains(&code)
+                || (0xFE30..=0xFE6F).contains(&code)
+                || (0xFF00..=0xFF60).contains(&code)
+                || (0xFFE0..=0xFFE6).contains(&code)
+                || (0x20000..=0x3FFFF).contains(&code);
+            if is_wide { 2 } else { 1 }
+        })
+        .sum()
+}
+
+/// 按终端显示列宽对文本右侧补空格，避免中文项目名导致 `stats` 列表错位。
+fn pad_display_width(s: &str, min_width: usize) -> String {
+    let w = approx_display_width(s);
+    if w >= min_width {
+        s.to_string()
+    } else {
+        let mut out = String::with_capacity(s.len() + (min_width - w));
+        out.push_str(s);
+        for _ in 0..(min_width - w) {
+            out.push(' ');
+        }
+        out
     }
 }
 
@@ -1447,9 +1485,10 @@ pub fn format_stats_cli(snap: &DashboardSnapshot) -> String {
     if !snap.by_project.is_empty() {
         out.push_str("\nTop Projects:\n");
         for p in snap.by_project.iter().take(5) {
+            let padded_name = pad_display_width(&p.project, 22);
             out.push_str(&format!(
-                "  {:<22} {:>5} cmds · {:>9} trimmed · {:.0}% fail · {}ms avg\n",
-                p.project,
+                "  {} {:>5} cmds · {:>9} trimmed · {:.0}% fail · {}ms avg\n",
+                padded_name,
                 p.commands,
                 fmt_bytes(p.bytes_saved),
                 p.fail_pct,
@@ -1800,5 +1839,27 @@ mod tests {
             extract_primary_ops("& 'f:/repos/fastsh/target/release/fastsh.exe' ui"),
             vec!["fastsh"]
         );
+    }
+
+    #[test]
+    fn sanitize_project_preserves_cjk_names_and_pads_cli_width() {
+        assert_eq!(
+            sanitize_project(Some(r"D:\轴承磨损监测系统\BWCM2026重构版")),
+            "BWCM2026重构版"
+        );
+        assert_eq!(
+            sanitize_project(Some(r"D:\轴承磨损监测系统\")),
+            "轴承磨损监测系统"
+        );
+        // 含空格及符号的目录名保留汉字与字母数字，仅将空白和非法符号转为下划线
+        assert_eq!(
+            sanitize_project(Some(r"C:\Users\SecretUser\我的 项目 (v2)")),
+            "我的_项目__v2_"
+        );
+        assert_eq!(sanitize_project(Some(r"C:\Users\SecretUser\...")), "workspace");
+
+        // 中文宽字符占 2 列，补齐后显示宽度应精确达到目标列宽
+        let padded = pad_display_width("BWCM2026重构版", 22);
+        assert_eq!(approx_display_width(&padded), 22);
     }
 }

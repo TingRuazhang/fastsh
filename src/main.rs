@@ -81,6 +81,15 @@ enum Commands {
         /// Skip installing PreToolUse enforcement hooks when using --with-rules
         #[arg(long)]
         no_hooks: bool,
+        /// Write read-only-first guidance rules without installing PreToolUse enforcement hooks
+        #[arg(long)]
+        soft_rules: bool,
+        /// Only configure specific agent IDs (repeatable, e.g. --agent antigravity)
+        #[arg(long = "agent")]
+        agents: Vec<String>,
+        /// Register the current binary path in place without copying to %LOCALAPPDATA%\fastsh
+        #[arg(long)]
+        in_place: bool,
     },
     /// Remove fastsh from detected AI coding agent configs
     Uninstall {
@@ -143,7 +152,7 @@ struct RunArgs {
     timeout_ms: Option<u64>,
     /// Fold repetitive build/test chatter and duplicate lines (default false)
     compact: Option<bool>,
-    /// Max response bytes before head+tail spill to %TEMP% (default 16384; 0 disables)
+    /// Max response bytes before smart digest or spill to %TEMP% (default 8800 on Antigravity, 16384 otherwise; 0 disables)
     max_output_bytes: Option<usize>,
 }
 
@@ -208,7 +217,6 @@ struct FastshMcp {
     tool_router: ToolRouter<Self>,
     sessions: Arc<SessionManager>,
     root: Option<PathBuf>,
-    run_max_output_bytes: usize,
     batch_max_output_bytes: usize,
     client_name: Arc<OnceLock<String>>,
 }
@@ -219,7 +227,6 @@ impl FastshMcp {
             tool_router: Self::tool_router(),
             sessions: Arc::new(SessionManager::new()),
             root,
-            run_max_output_bytes: output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES),
             batch_max_output_bytes: output::configured_max_output_bytes(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES),
             client_name: Arc::new(OnceLock::new()),
         }
@@ -231,13 +238,20 @@ impl FastshMcp {
             .cloned()
             .unwrap_or_else(|| metrics::resolve_mcp_client(""))
     }
+
+    /// 根据已识别的 MCP 客户端返回单条命令默认输出上限（Antigravity 自动采用 8.8 KB 防 10 KB 落盘）。
+    fn effective_run_max_output_bytes(&self) -> usize {
+        output::default_run_max_output_bytes_for_client(&self.client())
+    }
 }
 
 #[tool_router]
 impl FastshMcp {
     #[tool(description = "Run a single POSIX/bash command in-process (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) or isolated Windows external .exe with zero orphan-pipe hangs.")]
     async fn run(&self, Parameters(args): Parameters<RunArgs>) -> Result<CallToolResult, McpError> {
-        let cap = args.max_output_bytes.unwrap_or(self.run_max_output_bytes);
+        let cap = args
+            .max_output_bytes
+            .unwrap_or_else(|| self.effective_run_max_output_bytes());
         let compact = args.compact.unwrap_or(false);
         match shell::run_command_with_root(
             &args.cmd,
@@ -450,9 +464,13 @@ impl ServerHandler for FastshMcp {
         request: rmcp::model::InitializeRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::InitializeResult, McpError> {
-        let _ = self
-            .client_name
-            .set(metrics::resolve_mcp_client(&request.client_info.name));
+        let resolved_client = metrics::resolve_mcp_client(&request.client_info.name);
+        let _ = self.client_name.set(resolved_client.clone());
+        // 握手识别到宿主客户端后同步刷新后台会话输出上限，避免 Antigravity 超过 10 KB 触发宿主落盘
+        self.sessions
+            .set_default_max_output_bytes(output::default_run_max_output_bytes_for_client(
+                &resolved_client,
+            ));
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
     }
@@ -629,7 +647,18 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             root,
             with_rules,
             no_hooks,
-        } => match install::run_install_opts(dry_run, root.as_deref(), with_rules, no_hooks) {
+            soft_rules,
+            agents,
+            in_place,
+        } => match install::run_install_cli_opts(&install::InstallOptions {
+            dry_run,
+            root: root.as_deref(),
+            with_rules,
+            no_hooks,
+            soft_rules,
+            agents: &agents,
+            in_place,
+        }) {
             Ok(msg) => println!("{msg}"),
             Err(e) => {
                 eprintln!("install error: {e}");
@@ -719,5 +748,17 @@ mod tests {
     fn empty_root_is_rejected() {
         assert!(resolve_cli_root(Some("".to_string())).is_err());
         assert!(resolve_cli_root(Some("   ".to_string())).is_err());
+    }
+
+    #[test]
+    fn antigravity_client_adapts_default_run_budget() {
+        let srv = FastshMcp::new(None);
+        let _ = srv.client_name.set("antigravity".to_string());
+        if std::env::var("FASTSH_MAX_OUTPUT_BYTES").is_err() {
+            assert_eq!(
+                srv.effective_run_max_output_bytes(),
+                output::DEFAULT_ANTIGRAVITY_RUN_MAX_OUTPUT_BYTES
+            );
+        }
     }
 }
