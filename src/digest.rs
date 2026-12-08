@@ -200,7 +200,9 @@ pub(crate) fn classify_doc(text: &str, kind_hint: Option<&str>) -> DocKind {
 
     let mut non_empty_cnt = 0usize;
     let mut chatter_or_pass = 0usize;
-    let mut crit_cnt = 0usize;
+    let mut hard_err_cnt = 0usize;
+    let mut warn_cnt = 0usize;
+    let mut structured_err_cnt = 0usize;
     let mut heading_cnt = 0usize;
     let mut code_sym_cnt = 0usize;
     let mut pipe_rows = 0usize;
@@ -220,12 +222,22 @@ pub(crate) fn classify_doc(text: &str, kind_hint: Option<&str>) -> DocKind {
         }
         non_empty_cnt += 1;
 
-        if idx < 400 {
-            if output::is_build_chatter(tr) || output::is_passing_test_line(tr) {
-                chatter_or_pass += 1;
-            } else if output::is_critical_signal_line(tr) {
-                crit_cnt += 1;
+        if output::is_build_chatter(tr) || output::is_passing_test_line(tr) {
+            chatter_or_pass += 1;
+        } else {
+            match output::classify_signal_line(tr) {
+                output::SignalLevel::Error => {
+                    hard_err_cnt += 1;
+                    if output::is_structured_error_line(tr) {
+                        structured_err_cnt += 1;
+                    }
+                }
+                output::SignalLevel::Warning => warn_cnt += 1,
+                output::SignalLevel::None => {}
             }
+        }
+
+        if idx < 400 {
             if tr.starts_with("diff --git ") {
                 has_diff_git = true;
             } else if tr.starts_with("--- ") {
@@ -257,11 +269,15 @@ pub(crate) fn classify_doc(text: &str, kind_hint: Option<&str>) -> DocKind {
         }
     }
 
+    let crit_cnt = hard_err_cnt + warn_cnt;
     if chatter_or_pass >= 5 || (crit_cnt >= 2 && chatter_or_pass >= 2) {
         return DocKind::BuildLog;
     }
     if has_diff_git || (has_diff_minus && has_diff_plus && has_diff_hunk) {
         return DocKind::Diff;
+    }
+    if kind_hint == Some("log") && (hard_err_cnt >= 1 || warn_cnt >= 2 || chatter_or_pass >= 1) {
+        return DocKind::BuildLog;
     }
 
     let sample_non_empty = non_empty_cnt.min(200);
@@ -274,6 +290,9 @@ pub(crate) fn classify_doc(text: &str, kind_hint: Option<&str>) -> DocKind {
     }
     if heading_cnt >= 2 {
         return DocKind::Markdown;
+    }
+    if kind_hint.is_none() && structured_err_cnt >= 2 {
+        return DocKind::BuildLog;
     }
     if code_sym_cnt >= 3 && kind_hint != Some("md") {
         return DocKind::Code;
@@ -1416,6 +1435,325 @@ fn digest_table(text: &str, budget_bytes: usize, line_offset: usize, jump_hint: 
     truncate_utf8_fence_safe(&out, budget_bytes)
 }
 
+#[derive(Clone, Copy)]
+struct DiagBlock {
+    start_idx: usize,
+    end_idx: usize,
+}
+
+fn is_error_pre_context(raw_line: &str) -> bool {
+    let tr = raw_line.trim();
+    tr.starts_with(">   ")
+        || tr.starts_with("● ")
+        || (tr.starts_with("____") && tr.ends_with("____"))
+}
+
+fn is_error_continuation(raw_line: &str) -> bool {
+    let tr = raw_line.trim();
+    if tr.is_empty() || output::is_build_chatter(tr) || output::is_passing_test_line(tr) {
+        return false;
+    }
+    if raw_line.starts_with('\t')
+        || raw_line.starts_with("  ")
+        || (raw_line.starts_with(' ') && tr.starts_with(['|', '-', '>', '^', '~', '=']))
+    {
+        return true;
+    }
+    if tr.starts_with('|')
+        || tr.starts_with("-->")
+        || tr.starts_with("= note:")
+        || tr.starts_with("= help:")
+        || tr.starts_with("note:")
+        || tr.starts_with("help:")
+        || tr.starts_with("hint:")
+        || tr.starts_with("E   ")
+        || tr.starts_with(">   ")
+        || tr.starts_with("goroutine ")
+        || tr.starts_with("at ")
+        || tr.starts_with("File \"")
+        || tr.starts_with("Caused by:")
+        || tr.starts_with("Expected:")
+        || tr.starts_with("Received:")
+        || tr.starts_with("left:")
+        || tr.starts_with("right:")
+        || tr.starts_with("详情")
+        || tr.starts_with("原因")
+        || tr.starts_with("堆栈")
+    {
+        return true;
+    }
+    tr.split_once('|').is_some_and(|(lhs, _)| {
+        let lhs_t = lhs.trim();
+        !lhs_t.is_empty() && lhs_t.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+fn merge_overlapping_blocks(mut blocks: Vec<DiagBlock>) -> Vec<DiagBlock> {
+    if blocks.len() <= 1 {
+        return blocks;
+    }
+    blocks.sort_by_key(|b| (b.start_idx, b.end_idx));
+    let mut merged: Vec<DiagBlock> = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        if let Some(prev) = merged.last_mut() {
+            if b.start_idx <= prev.end_idx {
+                prev.end_idx = prev.end_idx.max(b.end_idx);
+                continue;
+            }
+        }
+        merged.push(b);
+    }
+    merged
+}
+
+fn extract_diagnostic_blocks(lines: &[&str]) -> (Vec<DiagBlock>, Vec<DiagBlock>, usize) {
+    let mut raw_errors: Vec<DiagBlock> = Vec::new();
+    let mut raw_warn_indices: Vec<usize> = Vec::new();
+    let mut folded_progress = 0usize;
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        let tr = lines[i].trim();
+        if output::is_build_chatter(tr) || output::is_passing_test_line(tr) {
+            folded_progress += 1;
+            i += 1;
+            continue;
+        }
+        match output::classify_signal_line(tr) {
+            output::SignalLevel::Error => {
+                let mut start = i;
+                if i > 0
+                    && raw_errors.last().is_none_or(|prev| i - 1 > prev.end_idx)
+                    && is_error_pre_context(lines[i - 1])
+                {
+                    start = i - 1;
+                }
+                let start_lower = lines[i].trim().to_ascii_lowercase();
+                let is_trace_header = start_lower.contains("traceback")
+                    || start_lower.contains("stack trace")
+                    || start_lower.contains("thread '");
+                let mut end = i;
+                let mut saw_indented = false;
+                let limit = (i + 9).min(lines.len());
+                let mut next = i + 1;
+                while next < limit {
+                    let nline = lines[next];
+                    let ntr = nline.trim();
+                    if ntr.is_empty()
+                        || output::is_build_chatter(ntr)
+                        || output::is_passing_test_line(ntr)
+                    {
+                        break;
+                    }
+                    if is_error_continuation(nline) {
+                        if nline.starts_with([' ', '\t']) {
+                            saw_indented = true;
+                        }
+                        end = next;
+                        next += 1;
+                        continue;
+                    }
+                    // Closing unindented exception line right after an indented traceback frame.
+                    if is_trace_header
+                        && saw_indented
+                        && !nline.starts_with([' ', '\t'])
+                        && (ntr.contains(':')
+                            || output::classify_signal_line(ntr) == output::SignalLevel::Error)
+                    {
+                        end = next;
+                    }
+                    break;
+                }
+                raw_errors.push(DiagBlock {
+                    start_idx: start,
+                    end_idx: end,
+                });
+                i = end + 1;
+            }
+            output::SignalLevel::Warning => {
+                raw_warn_indices.push(i);
+                i += 1;
+            }
+            output::SignalLevel::None => {
+                i += 1;
+            }
+        }
+    }
+
+    let error_blocks = merge_overlapping_blocks(raw_errors);
+
+    let mut raw_warnings: Vec<DiagBlock> = Vec::new();
+    for wi in raw_warn_indices {
+        if error_blocks
+            .iter()
+            .any(|b| wi >= b.start_idx && wi <= b.end_idx)
+        {
+            continue;
+        }
+        let mut end = wi;
+        if wi + 1 < lines.len()
+            && !error_blocks
+                .iter()
+                .any(|b| wi + 1 >= b.start_idx && wi < b.end_idx)
+            && lines[wi + 1].trim().starts_with("-->")
+        {
+            end = wi + 1;
+        }
+        raw_warnings.push(DiagBlock {
+            start_idx: wi,
+            end_idx: end,
+        });
+    }
+    let warning_blocks = merge_overlapping_blocks(raw_warnings);
+
+    (error_blocks, warning_blocks, folded_progress)
+}
+
+fn truncate_diag_line_utf8(line: &str, max_bytes: usize) -> String {
+    let clean = line.trim_end_matches(['\r', ' ', '\t']);
+    if max_bytes == 0 {
+        return String::new();
+    }
+    if clean.len() <= max_bytes {
+        return clean.to_string();
+    }
+    let cut = output::floor_char_boundary(clean, max_bytes.saturating_sub(3));
+    format!("{}…", &clean[..cut])
+}
+
+fn format_diag_block(
+    lines: &[&str],
+    block: &DiagBlock,
+    line_offset: usize,
+    max_line_bytes: usize,
+) -> String {
+    let mut s = format!(
+        "L{}: {}\n",
+        block.start_idx + 1 + line_offset,
+        truncate_diag_line_utf8(lines[block.start_idx], max_line_bytes)
+    );
+    let tail_end = block.end_idx.min(lines.len().saturating_sub(1));
+    if block.start_idx < tail_end {
+        for &line in &lines[(block.start_idx + 1)..=tail_end] {
+            s.push_str(&truncate_diag_line_utf8(line, max_line_bytes));
+            s.push('\n');
+        }
+    }
+    s
+}
+
+fn format_diagnostic_blocks_budgeted(
+    blocks: &[DiagBlock],
+    lines: &[&str],
+    line_offset: usize,
+    budget: usize,
+    label: &str,
+) -> (String, usize, usize) {
+    if blocks.is_empty() || budget < 24 {
+        return (String::new(), blocks.len(), 0);
+    }
+    let max_line_bytes = (budget / 2).clamp(160, 480);
+
+    // Fast path: emit all blocks in document order if they fit within `budget`.
+    let mut all_out = String::new();
+    let mut all_fit = true;
+    let mut max_end = 0usize;
+    for b in blocks {
+        let formatted = format_diag_block(lines, b, line_offset, max_line_bytes);
+        if all_out.len() + formatted.len() > budget {
+            all_fit = false;
+            break;
+        }
+        all_out.push_str(&formatted);
+        max_end = max_end.max(b.end_idx);
+    }
+    if all_fit {
+        return (all_out, 0, max_end);
+    }
+
+    if blocks.len() == 1 {
+        let formatted = format_diag_block(lines, &blocks[0], line_offset, max_line_bytes);
+        let mut cut = truncate_utf8_fence_safe(&formatted, budget.saturating_sub(1));
+        if !cut.is_empty() && !cut.ends_with('\n') && cut.len() < budget {
+            cut.push('\n');
+        }
+        return (cut, 0, blocks[0].end_idx);
+    }
+
+    let marker_reserve = 44usize;
+    if budget <= marker_reserve + 32 {
+        let formatted = format_diag_block(lines, &blocks[0], line_offset, max_line_bytes);
+        let mut cut = truncate_utf8_fence_safe(&formatted, budget.saturating_sub(1));
+        if !cut.is_empty() && !cut.ends_with('\n') && cut.len() < budget {
+            cut.push('\n');
+        }
+        return (cut, blocks.len().saturating_sub(1), blocks[0].end_idx);
+    }
+
+    let usable = budget.saturating_sub(marker_reserve);
+    let head_budget = (usable * 55) / 100;
+
+    let mut head_str = String::new();
+    let mut head_cnt = 0usize;
+    let mut max_emitted_end = 0usize;
+    while head_cnt < blocks.len() - 1 {
+        let formatted = format_diag_block(lines, &blocks[head_cnt], line_offset, max_line_bytes);
+        if head_str.len() + formatted.len() > head_budget {
+            break;
+        }
+        head_str.push_str(&formatted);
+        max_emitted_end = max_emitted_end.max(blocks[head_cnt].end_idx);
+        head_cnt += 1;
+    }
+    if head_cnt == 0 {
+        let formatted = format_diag_block(lines, &blocks[0], line_offset, max_line_bytes);
+        head_str = truncate_utf8_fence_safe(&formatted, head_budget.saturating_sub(1));
+        if !head_str.is_empty() && !head_str.ends_with('\n') {
+            head_str.push('\n');
+        }
+        max_emitted_end = blocks[0].end_idx;
+        head_cnt = 1;
+    }
+
+    let tail_budget = budget.saturating_sub(head_str.len() + marker_reserve);
+    let mut tail_items: Vec<(usize, String)> = Vec::new();
+    let mut tail_used = 0usize;
+    for idx in (head_cnt..blocks.len()).rev() {
+        let formatted = format_diag_block(lines, &blocks[idx], line_offset, max_line_bytes);
+        if tail_used + formatted.len() > tail_budget {
+            break;
+        }
+        tail_used += formatted.len();
+        tail_items.push((idx, formatted));
+    }
+    if tail_items.is_empty() && head_cnt < blocks.len() && tail_budget >= 24 {
+        let last_idx = blocks.len() - 1;
+        let formatted = format_diag_block(lines, &blocks[last_idx], line_offset, max_line_bytes);
+        let mut cut = truncate_utf8_fence_safe(&formatted, tail_budget.saturating_sub(1));
+        if !cut.is_empty() && !cut.ends_with('\n') && cut.len() < tail_budget {
+            cut.push('\n');
+        }
+        if !cut.is_empty() {
+            tail_items.push((last_idx, cut));
+        }
+    }
+    tail_items.reverse();
+
+    let omitted = blocks.len().saturating_sub(head_cnt + tail_items.len());
+    let mut out = head_str;
+    if omitted > 0 {
+        out.push_str(&format!("... [{omitted} {label} block(s) omitted] ...\n"));
+    }
+    for (idx, s) in tail_items {
+        out.push_str(&s);
+        max_emitted_end = max_emitted_end.max(blocks[idx].end_idx);
+    }
+    if out.len() > budget {
+        out = truncate_utf8_fence_safe(&out, budget);
+    }
+    (out, omitted, max_emitted_end)
+}
+
 fn digest_build_log(
     text: &str,
     budget_bytes: usize,
@@ -1442,41 +1780,75 @@ fn digest_build_log(
     }
 
     let lines: Vec<&str> = text.lines().collect();
-    let mut crit_lines = Vec::new();
-    let mut folded_progress = 0usize;
-    for (idx, line) in lines.iter().enumerate() {
-        let tr = line.trim();
-        if output::is_build_chatter(tr) || output::is_passing_test_line(tr) {
-            folded_progress += 1;
-        } else if output::is_critical_signal_line(tr) {
-            crit_lines.push(format!("L{}: {}", idx + 1 + line_offset, line.trim_end()));
+    let (error_blocks, warning_blocks, folded_progress) = extract_diagnostic_blocks(&lines);
+
+    let mut out = format!(
+        "[build/test log: {} lines, {} folded progress, {} error block(s), {} warning(s)]\n",
+        lines.len(),
+        folded_progress,
+        error_blocks.len(),
+        warning_blocks.len()
+    );
+
+    let diag_start_len = out.len();
+    let avail = budget_bytes.saturating_sub(out.len() + jump.len() + 16);
+    let errors_reach_eof = error_blocks
+        .last()
+        .is_some_and(|b| b.end_idx + 1 >= lines.len());
+    let tail_budget = if !error_blocks.is_empty() {
+        if errors_reach_eof {
+            0
+        } else if budget_bytes < 900 {
+            (avail / 5).min(120)
+        } else {
+            (avail / 4).clamp(100, 480)
+        }
+    } else {
+        (avail / 3).max(140).min(avail / 2)
+    };
+    let diag_budget = avail.saturating_sub(tail_budget);
+
+    let mut err_omitted = 0usize;
+    let mut max_emitted_err_end_idx = 0usize;
+    if !error_blocks.is_empty() && diag_budget >= 32 {
+        let (err_str, omitted, max_end) = format_diagnostic_blocks_budgeted(
+            &error_blocks,
+            &lines,
+            line_offset,
+            diag_budget,
+            "error",
+        );
+        out.push_str(&err_str);
+        err_omitted = omitted;
+        max_emitted_err_end_idx = max_end;
+    }
+
+    if err_omitted == 0 && !warning_blocks.is_empty() {
+        let warn_rem = (diag_start_len + diag_budget).saturating_sub(out.len());
+        if warn_rem >= 48 {
+            let (warn_str, _, _) = format_diagnostic_blocks_budgeted(
+                &warning_blocks,
+                &lines,
+                line_offset,
+                warn_rem,
+                "warning",
+            );
+            out.push_str(&warn_str);
         }
     }
 
-    let mut out = format!(
-        "[build/test log: {} lines, {} folded progress, {} diagnostic lines]\n",
-        lines.len(),
-        folded_progress,
-        crit_lines.len()
-    );
-    let tail_budget = (budget_bytes / 3).max(160);
-    let crit_cap = budget_bytes.saturating_sub(tail_budget + jump.len() + 24);
-    for c in crit_lines {
-        if out.len() + c.len() + 1 > crit_cap {
-            out.push_str("... [more diagnostics omitted]\n");
-            break;
-        }
-        out.push_str(&c);
-        out.push('\n');
-    }
-    let tail_lines: Vec<&str> = lines.iter().rev().take(12).copied().collect();
+    let tail_start = if !error_blocks.is_empty() {
+        lines.len().saturating_sub(12).max(max_emitted_err_end_idx + 1)
+    } else {
+        lines.len().saturating_sub(12)
+    };
     let mut tail_str = String::new();
-    for l in tail_lines.into_iter().rev() {
+    for l in &lines[tail_start.min(lines.len())..] {
         tail_str.push_str(l);
         tail_str.push('\n');
     }
     let rem = budget_bytes.saturating_sub(out.len() + jump.len() + 8);
-    if !tail_str.is_empty() && rem > 32 {
+    if !tail_str.trim().is_empty() && rem > 32 {
         out.push_str("--- tail ---\n");
         out.push_str(&truncate_utf8_fence_safe(&tail_str, rem.saturating_sub(14)));
         if !out.ends_with('\n') {
@@ -1724,9 +2096,18 @@ fn digest_flat_thread(
         None,
         false,
     );
+    let all_lines: Vec<&str> = text.lines().collect();
+    let error_blocks = if !matches!(jump_hint, JumpHint::Web { .. }) {
+        extract_diagnostic_blocks(&all_lines).0
+    } else {
+        Vec::new()
+    };
     let avail = budget_bytes.saturating_sub(jump.len() + 48);
-    let lead_budget = (avail * 36) / 100;
-    let tail_budget = (avail * 32) / 100;
+    let (lead_budget, tail_budget) = if !error_blocks.is_empty() {
+        ((avail * 24) / 100, (avail * 24) / 100)
+    } else {
+        ((avail * 36) / 100, (avail * 32) / 100)
+    };
     let mid_budget = avail.saturating_sub(lead_budget + tail_budget);
 
     let lead = truncate_utf8_fence_safe(text.trim_start(), lead_budget);
@@ -1763,16 +2144,37 @@ fn digest_flat_thread(
         + line_offset;
     let tail_end_line = total_lines + line_offset;
 
-    // Pick up to 4 high-signal middle anchors between lead and tail
+    // Pick up to 4 high-signal middle anchors (or middle error blocks for local logs) between lead and tail
     let lead_end_line = lead.lines().count().max(1);
     let tail_rel_start_line = tail_start_line.saturating_sub(line_offset);
+    let mid_errors: Vec<DiagBlock> = error_blocks
+        .iter()
+        .copied()
+        .filter(|b| b.end_idx + 1 > lead_end_line && b.start_idx + 1 < tail_rel_start_line)
+        .collect();
+
+    let mut anchors = String::new();
+    let mut mid_diag_header: Option<usize> = None;
+    if !mid_errors.is_empty() && mid_budget >= 80 {
+        let (rendered, _, _) = format_diagnostic_blocks_budgeted(
+            &mid_errors,
+            &all_lines,
+            line_offset,
+            mid_budget.saturating_sub(48),
+            "error",
+        );
+        if !rendered.is_empty() {
+            mid_diag_header = Some(mid_errors.len());
+            anchors = format!("\n{rendered}");
+        }
+    }
+
     let mid_candidates: Vec<&Chunk> = chunks
         .iter()
         .filter(|c| c.start_line > lead_end_line + 1 && c.end_line < tail_rel_start_line)
         .collect();
 
-    let mut anchors = String::new();
-    if !mid_candidates.is_empty() && mid_budget >= 120 {
+    if anchors.is_empty() && !mid_candidates.is_empty() && mid_budget >= 120 {
         let max_anchors = if mid_budget < 520 { 2 } else { 4 };
         let mut chosen: Vec<&Chunk> = Vec::new();
         // Priority pass 1: blocks with code fences or explicit fix:/solution:
@@ -1840,7 +2242,10 @@ fn digest_flat_thread(
 
     let mut out = String::new();
     out.push_str(&lead);
-    if !anchors.is_empty() {
+    if let Some(err_blocks_cnt) = mid_diag_header {
+        out.push_str(&format!("\n\n--- middle diagnostics ({err_blocks_cnt} error block(s)) ---"));
+        out.push_str(&anchors);
+    } else if !anchors.is_empty() {
         out.push_str("\n\n--- middle anchors ---");
         out.push_str(&anchors);
     } else {
@@ -1992,6 +2397,30 @@ pub fn smart_digest(
 
     // Zoom 3: ultra-tight micro-budget (< 300 B)
     if budget_bytes < 300 {
+        if !matches!(jump_hint, JumpHint::Web { .. }) && matches!(kind, DocKind::BuildLog | DocKind::Flat) {
+            let mut err_cnt = 0usize;
+            let mut first_err: Option<(usize, &str)> = None;
+            for (idx, raw) in text.lines().enumerate() {
+                let tr = raw.trim();
+                if output::is_hard_error_line(tr) {
+                    err_cnt += 1;
+                    if first_err.is_none() {
+                        first_err = Some((idx + 1 + line_offset, tr));
+                    }
+                }
+            }
+            if let Some((err_line_no, err_tr)) = first_err {
+                let prefix = format!("[{total_lines} lines · {}B · {err_cnt} err] L{err_line_no}: ", text.len());
+                let avail_err = budget_bytes.saturating_sub(prefix.len() + jump.len() + 2);
+                let err_snip = truncate_diag_line_utf8(err_tr, avail_err.max(16));
+                let card = if jump.is_empty() {
+                    format!("{prefix}{err_snip}")
+                } else {
+                    format!("{prefix}{err_snip}\n{jump}")
+                };
+                return truncate_utf8_fence_safe(&card, budget_bytes);
+            }
+        }
         let card = if jump.is_empty() {
             format!("[{total_lines} lines · {}B] {title}", text.len())
         } else {
@@ -2005,6 +2434,12 @@ pub fn smart_digest(
 
     // Zoom 2: compact Micro-Card (300..1200 B, typical 10-17 job run_batch)
     if budget_bytes < 1_200 {
+        if !matches!(jump_hint, JumpHint::Web { .. })
+            && (kind == DocKind::BuildLog
+                || (kind == DocKind::Flat && text.lines().any(|l| output::is_hard_error_line(l.trim()))))
+        {
+            return digest_build_log(text, budget_bytes, line_offset, jump_hint);
+        }
         let landmarks = if kind == DocKind::Json {
             digest_json(text, (budget_bytes / 2).max(160), &JumpHint::None)
         } else {
@@ -2365,5 +2800,100 @@ mod tests {
         let json_doc = r#"{"alpha": "very long payload string", "beta": [1, 2, 3, 4, 5]}"#;
         let d = smart_digest(json_doc, 24, Some("json"), 0, &JumpHint::None);
         assert!(d.len() <= 24, "tiny json digest exceeded 24B: {} ({d:?})", d.len());
+    }
+
+    #[test]
+    fn warnings_never_starve_rust_error_block_across_zoom_levels() {
+        let mut log = String::new();
+        log.push_str("   Compiling thiserror v2.0.0\n");
+        for i in 0..19 {
+            log.push_str(&format!("   Compiling dep_{i:02} v0.1.0\n"));
+        }
+        log.push_str("warning: unused variable: error_count\n");
+        for i in 0..39 {
+            log.push_str(&format!(
+                "warning: unused variable `var_{i:02}` in src/mod_{i:02}.rs:{i}:5\n"
+            ));
+        }
+        log.push_str(
+            "error[E0308]: mismatched types\n \
+             --> src/foo.rs:42:9\n  \
+              |\n\
+             42 |     let x: u32 = \"hello\";\n  \
+              |            ---   ^^^^^^^ expected `u32`, found `&str`\n",
+        );
+
+        for budget in [1400usize, 650, 220] {
+            let d = smart_digest(&log, budget, None, 0, &JumpHint::None);
+            assert!(d.len() <= budget, "budget {budget} exceeded: {}B\n{d}", d.len());
+            assert!(
+                d.contains("error[E0308]"),
+                "budget {budget} dropped error[E0308]:\n{d}"
+            );
+            if budget >= 650 {
+                assert!(
+                    d.contains("--> src/foo.rs:42:9"),
+                    "budget {budget} dropped location line:\n{d}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn flat_runtime_log_preserves_mid_python_traceback_and_cjk_errors() {
+        let mut py_lines = Vec::new();
+        for i in 0..198 {
+            py_lines.push(format!("[2026-01-01T00:00:{:02}] INFO worker tick {i}", i % 60));
+        }
+        py_lines.push("Traceback (most recent call last):".to_string());
+        py_lines.push("  File \"app.py\", line 88, in handle_request".to_string());
+        py_lines.push("    conn.query(sql)".to_string());
+        py_lines.push("RuntimeException: db timeout".to_string());
+        for i in 202..400 {
+            py_lines.push(format!("[2026-01-01T00:01:{:02}] INFO cleanup step {i}", i % 60));
+        }
+        let py_log = py_lines.join("\n");
+        let py_out = smart_digest(&py_log, 1800, None, 0, &JumpHint::None);
+        assert!(py_out.len() <= 1800, "py_out exceeded 1800B: {}", py_out.len());
+        assert!(py_out.contains("Traceback"), "{py_out}");
+        assert!(py_out.contains("app.py"), "{py_out}");
+        assert!(py_out.contains("RuntimeException: db timeout"), "{py_out}");
+
+        let mut zh_lines = Vec::new();
+        for i in 0..148 {
+            zh_lines.push(format!("[INFO] 处理请求阶段进度第 {i} 步完成"));
+        }
+        zh_lines.push("发生致命错误: 数据库连接失败".to_string());
+        zh_lines.push("  原因: ECONNREFUSED".to_string());
+        for i in 150..300 {
+            zh_lines.push(format!("[INFO] 后台巡检常规心跳日志第 {i} 条"));
+        }
+        let zh_log = zh_lines.join("\n");
+        for budget in [1600usize, 600] {
+            let zh_out = smart_digest(&zh_log, budget, None, 0, &JumpHint::None);
+            assert!(
+                zh_out.len() <= budget,
+                "zh_out exceeded {budget}B: {}B\n{zh_out}",
+                zh_out.len()
+            );
+            assert!(zh_out.contains("发生致命错误"), "missing error at {budget}B:\n{zh_out}");
+            assert!(zh_out.contains("原因: ECONNREFUSED"), "missing cause at {budget}B:\n{zh_out}");
+        }
+    }
+
+    #[test]
+    fn many_errors_keep_first_and_last_error_blocks() {
+        let mut lines = Vec::new();
+        for i in 1..=35 {
+            lines.push(format!(
+                "error[E{i:04}]: synthetic failure detail number {i} with extra padding text for budget pressure"
+            ));
+        }
+        let log = lines.join("\n");
+        let d = smart_digest(&log, 1500, Some("log"), 0, &JumpHint::None);
+        assert!(d.len() <= 1500, "exceeded 1500B: {}B", d.len());
+        assert!(d.contains("error[E0001]"), "first error missing:\n{d}");
+        assert!(d.contains("error[E0035]"), "last error missing:\n{d}");
+        assert!(d.contains("omitted"), "omission marker missing:\n{d}");
     }
 }

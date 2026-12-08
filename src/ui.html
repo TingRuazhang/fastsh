@@ -198,6 +198,21 @@
     justify-content: center;
   }
 
+  .lang-sel {
+    background: transparent;
+    color: var(--ink-2);
+    padding: 0 0.5rem;
+    cursor: pointer;
+    font-family: inherit;
+    outline: none;
+  }
+  .lang-sel option {
+    background: var(--surface);
+    color: var(--ink);
+  }
+  [data-theme="dark"] .lang-sel { color-scheme: dark; }
+  [data-theme="light"] .lang-sel { color-scheme: light; }
+
   /* Overflow popover */
   .menu-pop {
     position: absolute;
@@ -968,7 +983,7 @@
     .wrap { padding: 0 1.14rem 3.4rem; }
     .hdr { padding: 0.57rem 0; }
     .hdr-left { width: 100%; }
-    .hdr-right { width: 100%; justify-content: flex-end; }
+    .hdr-right { width: 100%; justify-content: flex-end; flex-wrap: wrap; }
     .hero-strip {
       grid-template-columns: 1fr;
     }
@@ -985,30 +1000,35 @@
 <div class="wrap">
   <header class="hdr">
     <div class="hdr-left">
-      <div class="brand" id="liveBrand" title="Polling every 1.5s">
+      <div class="brand" id="liveBrand" title="Polling every 1.5s" data-i18n-title="live.polling">
         <span class="dot dot-live" id="liveDot"></span>
         <span>fastsh</span>
       </div>
       <div class="active-filter-pill" id="activeFilterPill">
         <span id="filterLabel"></span>
-        <button type="button" id="clearFilterBtn" aria-label="Clear filter">×</button>
+        <button type="button" id="clearFilterBtn" aria-label="Clear filter" data-i18n-aria="aria.clearFilter">×</button>
       </div>
     </div>
     <div class="hdr-right">
-      <div class="win-seg" role="group" aria-label="Time window">
+      <div class="win-seg" role="group" aria-label="Time window" data-i18n-aria="aria.timeWindow">
         <button type="button" class="win-btn" data-win="24h">24h</button>
         <button type="button" class="win-btn" data-win="7d">7d</button>
-        <button type="button" class="win-btn" data-win="all">All</button>
+        <button type="button" class="win-btn" data-win="all" data-i18n="win.all">All</button>
       </div>
-      <button type="button" class="hdr-btn icon-btn" id="themeBtn" title="Toggle theme (T)">☀︎</button>
-      <button type="button" class="hdr-btn" id="shareBtn">Share</button>
-      <button type="button" class="hdr-btn icon-btn" id="moreBtn" title="More actions">⋯</button>
+      <select class="hdr-btn lang-sel" id="langSel" aria-label="Language" data-i18n-aria="aria.language" title="Language" data-i18n-title="aria.language">
+        <option value="en">EN</option>
+        <option value="ja">日本語</option>
+        <option value="zh">中文</option>
+      </select>
+      <button type="button" class="hdr-btn icon-btn" id="themeBtn" title="Toggle theme (T)" data-i18n-title="hdr.toggleTheme">☀︎</button>
+      <button type="button" class="hdr-btn" id="shareBtn" data-i18n="hdr.share">Share</button>
+      <button type="button" class="hdr-btn icon-btn" id="moreBtn" title="More actions" data-i18n-title="hdr.moreActions">⋯</button>
       <div class="menu-pop" id="moreMenu">
-        <button type="button" class="menu-item" id="menuDiagBtn">Run 1s diagnostic</button>
-        <button type="button" class="menu-item" id="menuClearBtn">Clear filters</button>
+        <button type="button" class="menu-item" id="menuDiagBtn" data-i18n="menu.runDiag">Run 1s diagnostic</button>
+        <button type="button" class="menu-item" id="menuClearBtn" data-i18n="menu.clearFilters">Clear filters</button>
         <div class="menu-divider"></div>
-        <button type="button" class="menu-item danger" id="menuResetBtn">Reset ledger</button>
-        <button type="button" class="menu-item danger" id="menuStopBtn">Stop server</button>
+        <button type="button" class="menu-item danger" id="menuResetBtn" data-i18n="menu.resetLedger">Reset ledger</button>
+        <button type="button" class="menu-item danger" id="menuStopBtn" data-i18n="menu.stopServer">Stop server</button>
       </div>
     </div>
   </header>
@@ -1018,63 +1038,63 @@
       <span class="dot dot-warn" id="alertRibbonDot"></span>
       <span class="alert-ribbon-text" id="alertRibbonText"></span>
     </div>
-    <button type="button" class="inspect-link" id="alertInspectBtn">Inspect →</button>
+    <button type="button" class="inspect-link" id="alertInspectBtn" data-i18n="alert.inspect">Inspect →</button>
   </div>
 
   <section class="cold-box" id="coldBox">
-    <div class="cold-kicker">Telemetry Ledger Empty</div>
-    <h1 class="cold-title">fastsh · standing by</h1>
-    <p class="cold-sub">No runs recorded yet. Connect an AI host or run a 1-second self-diagnostic to verify native built-ins and telemetry capture.</p>
+    <div class="cold-kicker" data-i18n="cold.kicker">Telemetry Ledger Empty</div>
+    <h1 class="cold-title" data-i18n="cold.title">fastsh · standing by</h1>
+    <p class="cold-sub" data-i18n="cold.sub">No runs recorded yet. Connect an AI host or run a 1-second self-diagnostic to verify native built-ins and telemetry capture.</p>
     <div class="cold-hosts" id="coldHosts"></div>
     <div class="cold-actions">
-      <button type="button" class="cta-signal" id="coldDiagBtn">Run 1s diagnostic</button>
+      <button type="button" class="cta-signal" id="coldDiagBtn" data-i18n="menu.runDiag">Run 1s diagnostic</button>
       <div class="cmd-pill">
         <span>fastsh install --with-rules</span>
-        <button type="button" class="cmd-copy" id="copyInstallBtn">Copy</button>
+        <button type="button" class="cmd-copy" id="copyInstallBtn" data-i18n="cold.copy">Copy</button>
       </div>
     </div>
   </section>
 
   <main class="instrument-body" id="instrumentBody">
-    <section class="hero-strip" aria-label="Primary telemetry summary">
+    <section class="hero-strip" aria-label="Primary telemetry summary" data-i18n-aria="aria.primarySummary">
       <!-- 1. TIME SAVED -->
       <div class="hero-cell" id="heroTimeCell">
-        <div class="hero-label">Time saved</div>
+        <div class="hero-label" data-i18n="hero.timeSaved">Time saved</div>
         <div class="hero-value" id="heroTime">~0s</div>
         <div class="hero-sub-1" id="heroTimeSub1">0 turns · 0 built-in</div>
       </div>
 
       <!-- 2. MONEY SAVED -->
       <div class="hero-cell hero-cell-money">
-        <div class="hero-label">Money saved</div>
+        <div class="hero-label" data-i18n="hero.moneySaved">Money saved</div>
         <div class="hero-value" id="heroMoney">~$0.00</div>
         <div class="hero-sub-1">
           <span id="heroMoneyPrefix">~0 tok · </span>
           <button type="button" class="inline-trigger" id="estTrigger">Gemini ▾</button>
         </div>
 
-        <div class="est-pop" id="estPopover" role="dialog" aria-label="Estimator assumptions">
+        <div class="est-pop" id="estPopover" role="dialog" aria-label="Estimator assumptions" data-i18n-aria="est.title">
           <div class="est-head">
-            <span class="est-title">Estimator assumptions</span>
-            <button type="button" class="est-reset" id="estResetBtn">Reset</button>
+            <span class="est-title" data-i18n="est.title">Estimator assumptions</span>
+            <button type="button" class="est-reset" id="estResetBtn" data-i18n="est.reset">Reset</button>
           </div>
-          <p class="est-note">Estimated from local counts · adjust assumptions below</p>
+          <p class="est-note" data-i18n="est.note">Estimated from local counts · adjust assumptions below</p>
           <div class="preset-grid" id="presetGrid"></div>
           <div class="est-fields">
             <div class="est-field">
-              <label for="inpCustomRate">Rate ($/M tok)</label>
+              <label for="inpCustomRate" data-i18n="est.rate">Rate ($/M tok)</label>
               <input id="inpCustomRate" type="number" step="0.1" min="0.01">
             </div>
             <div class="est-field">
-              <label for="inpTurnKTok">K tok / turn</label>
+              <label for="inpTurnKTok" data-i18n="est.turnKTok">K tok / turn</label>
               <input id="inpTurnKTok" type="number" step="1" min="0">
             </div>
             <div class="est-field">
-              <label for="inpSpawnMs">Spawn ms</label>
+              <label for="inpSpawnMs" data-i18n="est.spawnMs">Spawn ms</label>
               <input id="inpSpawnMs" type="number" step="50" min="0">
             </div>
             <div class="est-field">
-              <label for="inpTurnS">Turn sec</label>
+              <label for="inpTurnS" data-i18n="est.turnS">Turn sec</label>
               <input id="inpTurnS" type="number" step="0.5" min="0">
             </div>
           </div>
@@ -1083,9 +1103,9 @@
 
       <!-- 3. CONTEXT SAVED -->
       <div class="hero-cell" id="heroCtxCell">
-        <div class="hero-label">Context saved</div>
+        <div class="hero-label" data-i18n="hero.contextSaved">Context saved</div>
         <div class="hero-value signal" id="heroPct">0%</div>
-        <div class="comp-bar" title="Context compression breakdown">
+        <div class="comp-bar" title="Context compression breakdown" data-i18n-title="hero.compBreakdown">
           <div class="comp-seg-web" id="barWeb" style="width:0%"></div>
           <div class="comp-seg-shell" id="barShell" style="width:0%"></div>
           <div class="comp-seg-sent" id="barSent" style="width:0%"></div>
@@ -1095,7 +1115,7 @@
 
       <!-- 4. TURNS SAVED -->
       <div class="hero-cell" id="heroTurnsCell">
-        <div class="hero-label">Turns saved</div>
+        <div class="hero-label" data-i18n="hero.turnsSaved">Turns saved</div>
         <div class="hero-value" id="heroTurns">0</div>
         <div class="hero-sub-1" id="heroTurnsSub1">0 commands · 0 batches</div>
       </div>
@@ -1103,21 +1123,21 @@
 
     <section class="detail-panel" id="detailPanel">
       <div class="detail-tabs" role="tablist">
-        <button type="button" class="detail-tab active" data-tab="hosts" role="tab">Hosts</button>
-        <button type="button" class="detail-tab" data-tab="activity" role="tab">Activity</button>
-        <button type="button" class="detail-tab" data-tab="projects" role="tab">Projects</button>
-        <button type="button" class="detail-tab" data-tab="trace" role="tab">Trace</button>
-        <button type="button" class="detail-tab" data-tab="alerts" role="tab" id="alertsTabBtn">Alerts</button>
+        <button type="button" class="detail-tab active" data-tab="hosts" role="tab" data-i18n="tab.hosts">Hosts</button>
+        <button type="button" class="detail-tab" data-tab="activity" role="tab" data-i18n="tab.activity">Activity</button>
+        <button type="button" class="detail-tab" data-tab="projects" role="tab" data-i18n="tab.projects">Projects</button>
+        <button type="button" class="detail-tab" data-tab="trace" role="tab" data-i18n="tab.trace">Trace</button>
+        <button type="button" class="detail-tab" data-tab="alerts" role="tab" id="alertsTabBtn" data-i18n="tab.alerts">Alerts</button>
       </div>
 
       <div class="tab-pane open" id="tabHosts"></div>
 
       <div class="tab-pane" id="tabActivity">
         <div class="activity-bar">
-          <div class="chart-readout" id="chartReadout">Hover bars to inspect window buckets</div>
-          <div class="mode-seg" role="group" aria-label="Chart series">
-            <button type="button" class="mode-btn" data-chart="data">Data</button>
-            <button type="button" class="mode-btn" data-chart="commands">Commands</button>
+          <div class="chart-readout" id="chartReadout" data-i18n="chart.hoverHint">Hover bars to inspect window buckets</div>
+          <div class="mode-seg" role="group" aria-label="Chart series" data-i18n-aria="aria.chartSeries">
+            <button type="button" class="mode-btn" data-chart="data" data-i18n="chart.data">Data</button>
+            <button type="button" class="mode-btn" data-chart="commands" data-i18n="chart.commands">Commands</button>
           </div>
         </div>
         <div class="chart-wrap">
@@ -1125,7 +1145,7 @@
         </div>
         <div class="chart-legend">
           <div class="legend-items" id="chartLegend"></div>
-          <span>5px dots mark failures or spill warnings</span>
+          <span data-i18n="chart.dotNote">5px dots mark failures or spill warnings</span>
         </div>
       </div>
 
@@ -1137,11 +1157,11 @@
 </div>
 
 <!-- Share Card Modal -->
-<div class="modal-backdrop" id="shareModal" role="dialog" aria-modal="true" aria-label="Share summary card">
+<div class="modal-backdrop" id="shareModal" role="dialog" aria-modal="true" aria-label="Share summary card" data-i18n-aria="share.aria">
   <div class="modal-box">
     <div class="modal-head">
-      <span class="modal-title">Summary Card (1200×630 PNG)</span>
-      <button type="button" class="hdr-btn" id="closeShareBtn">Close</button>
+      <span class="modal-title" data-i18n="share.title">Summary Card (1200×630 PNG)</span>
+      <button type="button" class="hdr-btn" id="closeShareBtn" data-i18n="share.close">Close</button>
     </div>
     <div class="share-preview">
       <canvas id="shareCanvas" width="1200" height="630"></canvas>
@@ -1149,11 +1169,11 @@
     <div class="modal-foot">
       <label class="chk-label">
         <input type="checkbox" id="hideProjChk" checked>
-        <span>Hide project names</span>
+        <span data-i18n="share.hideProjects">Hide project names</span>
       </label>
       <div class="modal-actions">
-        <button type="button" class="hdr-btn" id="copyPngBtn">Copy PNG</button>
-        <button type="button" class="cta-signal" id="downloadPngBtn">Download PNG</button>
+        <button type="button" class="hdr-btn" id="copyPngBtn" data-i18n="share.copyPng">Copy PNG</button>
+        <button type="button" class="cta-signal" id="downloadPngBtn" data-i18n="share.downloadPng">Download PNG</button>
       </div>
     </div>
   </div>
@@ -1164,7 +1184,587 @@
 <script>
 (() => {
   const TOKEN = "__FASTSH_CSRF_TOKEN__";
+  const CUSTOM_LOCALES = __FASTSH_CUSTOM_LOCALES__;
   const UI_FONT = '"Segoe UI", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif';
+
+  const BUILTIN_LANGS = new Set(["en", "ja", "zh"]);
+  const SUPPORTED_LANGS = new Set(["en", "ja", "zh"]);
+  const RESERVED_LANG_CODES = new Set(["__proto__", "constructor", "prototype", "tostring", "valueof", "hasownproperty"]);
+  const SINGLE_UNIT_KEYS = new Set(["unit.turn", "unit.cmd", "unit.command", "unit.batch", "unit.run", "unit.web"]);
+  const LANG_LOCALES = Object.assign(Object.create(null), {
+    en: "en-US",
+    ja: "ja-JP",
+    zh: "zh-CN"
+  });
+  const I18N = Object.assign(Object.create(null), {
+    en: {
+      "live.polling": "Polling every 1.5s",
+      "live.active": "Live · polling every 1.5s",
+      "live.disconnected": "Server disconnected",
+      "aria.clearFilter": "Clear filter",
+      "aria.timeWindow": "Time window",
+      "aria.language": "Language",
+      "aria.primarySummary": "Primary telemetry summary",
+      "aria.chartSeries": "Chart series",
+      "win.all": "All",
+      "hdr.toggleTheme": "Toggle theme (T)",
+      "hdr.share": "Share",
+      "hdr.moreActions": "More actions",
+      "menu.runDiag": "Run 1s diagnostic",
+      "menu.clearFilters": "Clear filters",
+      "menu.resetLedger": "Reset ledger",
+      "menu.stopServer": "Stop server",
+      "alert.inspect": "Inspect →",
+      "alert.countOne": "1 alert",
+      "alert.countMany": "{n} alerts",
+      "alert.tabWithCount": "Alerts ({n})",
+      "alert.allClear": "All clear — no host blindspots, spill risks, or failing loops detected.",
+      "cold.kicker": "Telemetry Ledger Empty",
+      "cold.title": "fastsh · standing by",
+      "cold.sub": "No runs recorded yet. Connect an AI host or run a 1-second self-diagnostic to verify native built-ins and telemetry capture.",
+      "cold.copy": "Copy",
+      "status.configured": "configured",
+      "status.detected": "detected",
+      "status.notFound": "not found",
+      "hero.timeSaved": "Time saved",
+      "hero.timeSub": "{turns} · {builtin} built-in",
+      "hero.timeTip": "Est. ({spawnMs}ms/spawn · {turnS}s/turn)",
+      "hero.moneySaved": "Money saved",
+      "hero.moneyPrefix": "~{tok} tok · ",
+      "hero.moneyTipTurns": "Est. @ ${rate}/M · {trimmed} trimmed + {turnTok} turn tok ({turnKTok}K/turn)",
+      "hero.moneyTipTrim": "Est. @ ${rate}/M · {trimmed} trimmed tok",
+      "hero.contextSaved": "Context saved",
+      "hero.compBreakdown": "Context compression breakdown",
+      "hero.ctxSub": "{bytes} trimmed",
+      "hero.turnsSaved": "Turns saved",
+      "hero.turnsSub": "{cmds} · {batches}",
+      "hero.turnsTip": "{pct}% native · {med}ms median",
+      "est.title": "Estimator assumptions",
+      "est.reset": "Reset",
+      "est.note": "Estimated from local counts · adjust assumptions below",
+      "est.rate": "Rate ($/M tok)",
+      "est.turnKTok": "K tok / turn",
+      "est.spawnMs": "Spawn ms",
+      "est.turnS": "Turn sec",
+      "est.custom": "Custom",
+      "tab.hosts": "Hosts",
+      "tab.activity": "Activity",
+      "tab.projects": "Projects",
+      "tab.trace": "Trace",
+      "tab.alerts": "Alerts",
+      "hosts.empty": "No host activity recorded in this window.",
+      "hosts.tip": "{runs} · {avg} · {failed} failed",
+      "hosts.avg": "{ms} avg",
+      "hosts.idle": "idle",
+      "hosts.sub": "{cmds} · {turns}",
+      "projects.empty": "No project telemetry in this window.",
+      "projects.tip": "{sent} sent · {avg} avg · {fail}% failed",
+      "projects.sub": "{cmds} · {pct}% trimmed",
+      "projects.default": "(default)",
+      "cat.all": "All",
+      "cat.search": "Search & Read",
+      "cat.build": "Build & Test",
+      "cat.web": "Web",
+      "cat.git": "Git",
+      "cat.shell": "Shell",
+      "client.other": "Other",
+      "trace.empty": "No recent tool runs in this window.",
+      "trace.dag": "DAG batch · {n} jobs ({ops})",
+      "trace.batch": "batch · {n} cmds ({ops})",
+      "trace.detailCmds": "{total} ({builtin} built-in, {external} external)",
+      "trace.detailWeb": "{hits} ({cached} cached)",
+      "trace.detailFail": "{failed} failed, {timedOut} timed out",
+      "trace.detailOk": "succeeded",
+      "trace.detailSpilled": "output spilled to file",
+      "trace.detailHostSpill": "exceeded 10 KB host inline threshold",
+      "trace.detailSlowest": "slowest step: {op} ({ms})",
+      "trace.colTime": "Time",
+      "trace.colCategory": "Category",
+      "trace.colActivity": "Activity",
+      "trace.colContext": "Context",
+      "trace.colLatency": "Latency",
+      "chart.hoverHint": "Hover bars to inspect window buckets",
+      "chart.data": "Data",
+      "chart.commands": "Commands",
+      "chart.dotNote": "5px dots mark failures or spill warnings",
+      "chart.legendSaved": "Bytes saved",
+      "chart.legendSent": "Bytes sent",
+      "chart.legendTurns": "Turns saved",
+      "chart.legendCmds": "Commands",
+      "chart.hoverData": "{lbl} · {saved} saved · {sent} sent · {cmds} cmds",
+      "chart.hoverCmds": "{lbl} · {turns} turns saved · {cmds} cmds · {fails} failures",
+      "chart.totalData": "Window total: {saved} saved · {sent} sent",
+      "chart.totalCmds": "Window total: {turns} turns saved · {cmds} cmds",
+      "ago.now": "just now",
+      "ago.s": "{n}s ago",
+      "ago.m": "{n}m ago",
+      "ago.h": "{n}h ago",
+      "ago.d": "{n}d ago",
+      "share.aria": "Share summary card",
+      "share.title": "Summary Card (1200×630 PNG)",
+      "share.close": "Close",
+      "share.hideProjects": "Hide project names",
+      "share.copyPng": "Copy PNG",
+      "share.downloadPng": "Download PNG",
+      "share.allTime": "All time",
+      "share.lastWin": "Last {win}",
+      "share.hostPrefix": "Host: {host}",
+      "share.allHosts": "All active hosts",
+      "share.timeSub1": "Est. · {turns} + {builtin} built-in",
+      "share.timeSub2": "{spawnMs}ms/spawn · {turnS}s/turn",
+      "share.moneySub1": "Est. · ~{tok} input tok · {preset}",
+      "share.moneySub2": "${rate}/M input tokens",
+      "share.moneySub2Turns": "${rate}/M · {turnKTok}K tok/turn",
+      "share.turnsSub1": "{cmds} in {batches}",
+      "share.footerHosts": "Hosts: {hosts}",
+      "share.footerDefault": "Local Windows MCP shell + web telemetry",
+      "share.footerRight": "fastsh · 100% local",
+      "toast.diagOk": "Self-diagnostic recorded",
+      "toast.diagFail": "Diagnostic failed: {msg}",
+      "toast.copiedCmd": "Copied command",
+      "toast.copyUnavail": "Copy unavailable in this browser",
+      "toast.resetConfirm": "Reset local fastsh metrics ledger?",
+      "toast.resetOk": "Ledger reset",
+      "toast.resetFail": "Reset failed: {msg}",
+      "toast.stopped": "Dashboard server stopped",
+      "toast.stopFail": "Stop failed: {msg}",
+      "toast.pngCopied": "PNG copied to clipboard",
+      "toast.pngBlocked": "Copy PNG blocked — use Download PNG",
+      "unit.turn.one": "{n} turn",
+      "unit.turn.many": "{n} turns",
+      "unit.cmd.one": "{n} cmd",
+      "unit.cmd.many": "{n} cmds",
+      "unit.command.one": "{n} command",
+      "unit.command.many": "{n} commands",
+      "unit.batch.one": "{n} batch",
+      "unit.batch.many": "{n} batches",
+      "unit.run.one": "{n} run",
+      "unit.run.many": "{n} runs",
+      "unit.web.one": "{n} web fetch",
+      "unit.web.many": "{n} web fetches"
+    },
+    ja: {
+      "live.polling": "1.5秒ごとに更新中",
+      "live.active": "稼働中 · 1.5秒ごとに更新",
+      "live.disconnected": "サーバー切断",
+      "aria.clearFilter": "フィルター解除",
+      "aria.timeWindow": "集計期間",
+      "aria.language": "表示言語",
+      "aria.primarySummary": "主要テレメトリ概要",
+      "aria.chartSeries": "グラフ系列",
+      "win.all": "全期間",
+      "hdr.toggleTheme": "テーマ切替 (T)",
+      "hdr.share": "共有",
+      "hdr.moreActions": "その他の操作",
+      "menu.runDiag": "1秒セルフ診断を実行",
+      "menu.clearFilters": "フィルターを解除",
+      "menu.resetLedger": "集計ログをリセット",
+      "menu.stopServer": "サーバーを停止",
+      "alert.inspect": "確認 →",
+      "alert.countOne": "アラート 1 件",
+      "alert.countMany": "アラート {n} 件",
+      "alert.tabWithCount": "アラート ({n})",
+      "alert.allClear": "問題なし — ホスト未検出・出力超過・失敗ループは検出されていません。",
+      "cold.kicker": "集計データなし",
+      "cold.title": "fastsh · 待機中",
+      "cold.sub": "まだ実行履歴がありません。AI ホストを接続するか、1秒セルフ診断を実行してビルトイン動作と集計を確認してください。",
+      "cold.copy": "コピー",
+      "status.configured": "設定済み",
+      "status.detected": "検出済み",
+      "status.notFound": "未検出",
+      "hero.timeSaved": "節約時間",
+      "hero.timeSub": "{turns} · ビルトイン {builtin} 件",
+      "hero.timeTip": "推定 ({spawnMs}ms/起動 · {turnS}秒/ターン)",
+      "hero.moneySaved": "節約コスト",
+      "hero.moneyPrefix": "約 {tok} tok · ",
+      "hero.moneyTipTurns": "推定 @ ${rate}/M · 圧縮 {trimmed} + ターン削減 {turnTok} tok ({turnKTok}K/ターン)",
+      "hero.moneyTipTrim": "推定 @ ${rate}/M · 圧縮 {trimmed} tok",
+      "hero.contextSaved": "コンテキスト削減",
+      "hero.compBreakdown": "コンテキスト圧縮の内訳",
+      "hero.ctxSub": "{bytes} 削減",
+      "hero.turnsSaved": "削減ターン数",
+      "hero.turnsSub": "{cmds} · {batches}",
+      "hero.turnsTip": "ネイティブ {pct}% · 中央値 {med}ms",
+      "est.title": "推定パラメータ",
+      "est.reset": "リセット",
+      "est.note": "ローカル集計からの推定値 · 下の前提値を調整できます",
+      "est.rate": "単価 ($/M tok)",
+      "est.turnKTok": "K tok / ターン",
+      "est.spawnMs": "起動時間 (ms)",
+      "est.turnS": "ターン時間 (秒)",
+      "est.custom": "カスタム",
+      "tab.hosts": "ホスト",
+      "tab.activity": "アクティビティ",
+      "tab.projects": "プロジェクト",
+      "tab.trace": "実行履歴",
+      "tab.alerts": "アラート",
+      "hosts.empty": "この期間に記録されたホスト実行はありません。",
+      "hosts.tip": "{runs} · {avg} · 失敗 {failed} 件",
+      "hosts.avg": "平均 {ms}",
+      "hosts.idle": "待機中",
+      "hosts.sub": "{cmds} · {turns}",
+      "projects.empty": "この期間のプロジェクト集計はありません。",
+      "projects.tip": "送信 {sent} · 平均 {avg} · 失敗率 {fail}%",
+      "projects.sub": "{cmds} · {pct}% 削減",
+      "projects.default": "(デフォルト)",
+      "cat.all": "すべて",
+      "cat.search": "検索・読取",
+      "cat.build": "ビルド・テスト",
+      "cat.web": "Web",
+      "cat.git": "Git",
+      "cat.shell": "シェル",
+      "client.other": "その他",
+      "trace.empty": "この期間のツール実行履歴はありません。",
+      "trace.dag": "DAG バッチ · {n} ジョブ ({ops})",
+      "trace.batch": "バッチ · {n} コマンド ({ops})",
+      "trace.detailCmds": "{total} (ビルトイン {builtin}, 外部 {external})",
+      "trace.detailWeb": "{hits} (キャッシュ {cached})",
+      "trace.detailFail": "失敗 {failed} 件, タイムアウト {timedOut} 件",
+      "trace.detailOk": "成功",
+      "trace.detailSpilled": "出力を一時ファイルへ退避",
+      "trace.detailHostSpill": "10 KB インライン上限を超過",
+      "trace.detailSlowest": "最遅ステップ: {op} ({ms})",
+      "trace.colTime": "時刻",
+      "trace.colCategory": "分類",
+      "trace.colActivity": "アクティビティ",
+      "trace.colContext": "コンテキスト",
+      "trace.colLatency": "所要時間",
+      "chart.hoverHint": "バーにカーソルを合わせると期間ごとの詳細を表示します",
+      "chart.data": "データ量",
+      "chart.commands": "コマンド数",
+      "chart.dotNote": "5px の点は失敗または出力超過警告を示します",
+      "chart.legendSaved": "削減バイト数",
+      "chart.legendSent": "送信バイト数",
+      "chart.legendTurns": "削減ターン数",
+      "chart.legendCmds": "コマンド数",
+      "chart.hoverData": "{lbl} · {saved} 削減 · {sent} 送信 · {cmds} コマンド",
+      "chart.hoverCmds": "{lbl} · {turns} ターン削減 · {cmds} コマンド · {fails} 失敗",
+      "chart.totalData": "期間合計: {saved} 削減 · {sent} 送信",
+      "chart.totalCmds": "期間合計: {turns} ターン削減 · {cmds} コマンド",
+      "ago.now": "たった今",
+      "ago.s": "{n}秒前",
+      "ago.m": "{n}分前",
+      "ago.h": "{n}時間前",
+      "ago.d": "{n}日前",
+      "share.aria": "サマリーカードを共有",
+      "share.title": "サマリーカード (1200×630 PNG)",
+      "share.close": "閉じる",
+      "share.hideProjects": "プロジェクト名を隠す",
+      "share.copyPng": "PNG をコピー",
+      "share.downloadPng": "PNG を保存",
+      "share.allTime": "全期間",
+      "share.lastWin": "直近 {win}",
+      "share.hostPrefix": "ホスト: {host}",
+      "share.allHosts": "全アクティブホスト",
+      "share.timeSub1": "推定 · {turns} + ビルトイン {builtin} 件",
+      "share.timeSub2": "{spawnMs}ms/起動 · {turnS}秒/ターン",
+      "share.moneySub1": "推定 · 約 {tok} 入力 tok · {preset}",
+      "share.moneySub2": "${rate}/M 入力トークン",
+      "share.moneySub2Turns": "${rate}/M · {turnKTok}K tok/ターン",
+      "share.turnsSub1": "{cmds} / {batches}",
+      "share.footerHosts": "ホスト: {hosts}",
+      "share.footerDefault": "ローカル Windows MCP シェル + Web テレメトリ",
+      "share.footerRight": "fastsh · 100% ローカル",
+      "toast.diagOk": "セルフ診断を記録しました",
+      "toast.diagFail": "診断に失敗しました: {msg}",
+      "toast.copiedCmd": "コマンドをコピーしました",
+      "toast.copyUnavail": "このブラウザではコピーできません",
+      "toast.resetConfirm": "ローカルの fastsh 集計ログをリセットしますか？",
+      "toast.resetOk": "集計ログをリセットしました",
+      "toast.resetFail": "リセット失敗: {msg}",
+      "toast.stopped": "ダッシュボードサーバーを停止しました",
+      "toast.stopFail": "停止失敗: {msg}",
+      "toast.pngCopied": "PNG をクリップボードにコピーしました",
+      "toast.pngBlocked": "PNG コピーがブロックされました — PNG 保存をご利用ください",
+      "unit.turn": "{n} ターン",
+      "unit.cmd": "{n} 件",
+      "unit.command": "{n} コマンド",
+      "unit.batch": "{n} バッチ",
+      "unit.run": "{n} 回",
+      "unit.web": "Web 取得 {n} 件"
+    },
+    zh: {
+      "live.polling": "每 1.5 秒轮询",
+      "live.active": "运行中 · 每 1.5 秒轮询",
+      "live.disconnected": "服务器已断开",
+      "aria.clearFilter": "清除筛选",
+      "aria.timeWindow": "时间范围",
+      "aria.language": "界面语言",
+      "aria.primarySummary": "核心统计摘要",
+      "aria.chartSeries": "图表系列",
+      "win.all": "全部",
+      "hdr.toggleTheme": "切换主题 (T)",
+      "hdr.share": "分享",
+      "hdr.moreActions": "更多操作",
+      "menu.runDiag": "运行 1 秒自检",
+      "menu.clearFilters": "清除筛选",
+      "menu.resetLedger": "重置统计日志",
+      "menu.stopServer": "停止服务",
+      "alert.inspect": "查看 →",
+      "alert.countOne": "1 条告警",
+      "alert.countMany": "{n} 条告警",
+      "alert.tabWithCount": "告警 ({n})",
+      "alert.allClear": "一切正常 — 未检测到主机盲区、输出溢出风险或失败循环。",
+      "cold.kicker": "暂无统计记录",
+      "cold.title": "fastsh · 待命中",
+      "cold.sub": "尚无运行记录。请连接 AI 助手或运行 1 秒自检以验证内置命令和本地统计。",
+      "cold.copy": "复制",
+      "status.configured": "已配置",
+      "status.detected": "已检测到",
+      "status.notFound": "未找到",
+      "hero.timeSaved": "节省时间",
+      "hero.timeSub": "{turns} · {builtin} 次内置",
+      "hero.timeTip": "估算 ({spawnMs}ms/启动 · {turnS}s/轮)",
+      "hero.moneySaved": "节省费用",
+      "hero.moneyPrefix": "约 {tok} tok · ",
+      "hero.moneyTipTurns": "估算 @ ${rate}/M · 压缩 {trimmed} + 省轮 {turnTok} tok ({turnKTok}K/轮)",
+      "hero.moneyTipTrim": "估算 @ ${rate}/M · 压缩 {trimmed} tok",
+      "hero.contextSaved": "上下文压缩",
+      "hero.compBreakdown": "上下文压缩占比",
+      "hero.ctxSub": "已压缩 {bytes}",
+      "hero.turnsSaved": "减少轮次",
+      "hero.turnsSub": "{cmds} · {batches}",
+      "hero.turnsTip": "{pct}% 内置 · 中位 {med}ms",
+      "est.title": "估算参数",
+      "est.reset": "重置",
+      "est.note": "基于本地计数估算 · 可在下方调整参数",
+      "est.rate": "费率 ($/M tok)",
+      "est.turnKTok": "K tok / 轮",
+      "est.spawnMs": "启动耗时 (ms)",
+      "est.turnS": "单轮耗时 (秒)",
+      "est.custom": "自定义",
+      "tab.hosts": "主机",
+      "tab.activity": "活动",
+      "tab.projects": "项目",
+      "tab.trace": "追踪",
+      "tab.alerts": "告警",
+      "hosts.empty": "当前时间窗口内无主机活动记录。",
+      "hosts.tip": "{runs} · {avg} · {failed} 次失败",
+      "hosts.avg": "均耗时 {ms}",
+      "hosts.idle": "空闲",
+      "hosts.sub": "{cmds} · {turns}",
+      "projects.empty": "当前时间窗口内无项目统计。",
+      "projects.tip": "发送 {sent} · 均耗时 {avg} · 失败率 {fail}%",
+      "projects.sub": "{cmds} · 压缩 {pct}%",
+      "projects.default": "(默认)",
+      "cat.all": "全部",
+      "cat.search": "搜索与读取",
+      "cat.build": "构建与测试",
+      "cat.web": "网页",
+      "cat.git": "Git",
+      "cat.shell": "Shell",
+      "client.other": "其他",
+      "trace.empty": "当前时间窗口内无最近调用记录。",
+      "trace.dag": "DAG 批处理 · {n} 项 ({ops})",
+      "trace.batch": "批处理 · {n} 条命令 ({ops})",
+      "trace.detailCmds": "{total} ({builtin} 内置, {external} 外部)",
+      "trace.detailWeb": "{hits} ({cached} 命中缓存)",
+      "trace.detailFail": "{failed} 失败, {timedOut} 超时",
+      "trace.detailOk": "成功",
+      "trace.detailSpilled": "输出已写入临时文件",
+      "trace.detailHostSpill": "超过 10 KB 内联阈值",
+      "trace.detailSlowest": "最慢步骤: {op} ({ms})",
+      "trace.colTime": "时间",
+      "trace.colCategory": "分类",
+      "trace.colActivity": "活动",
+      "trace.colContext": "上下文",
+      "trace.colLatency": "耗时",
+      "chart.hoverHint": "悬停柱状图查看时间分段详情",
+      "chart.data": "数据量",
+      "chart.commands": "命令数",
+      "chart.dotNote": "5px 圆点表示失败或输出溢出警告",
+      "chart.legendSaved": "节省字节",
+      "chart.legendSent": "发送字节",
+      "chart.legendTurns": "减少轮次",
+      "chart.legendCmds": "命令数",
+      "chart.hoverData": "{lbl} · 节省 {saved} · 发送 {sent} · {cmds} 命令",
+      "chart.hoverCmds": "{lbl} · 减少 {turns} 轮 · {cmds} 命令 · {fails} 失败",
+      "chart.totalData": "窗口总计: 节省 {saved} · 发送 {sent}",
+      "chart.totalCmds": "窗口总计: 减少 {turns} 轮 · {cmds} 命令",
+      "ago.now": "刚刚",
+      "ago.s": "{n}秒前",
+      "ago.m": "{n}分钟前",
+      "ago.h": "{n}小时前",
+      "ago.d": "{n}天前",
+      "share.aria": "分享统计卡片",
+      "share.title": "统计卡片 (1200×630 PNG)",
+      "share.close": "关闭",
+      "share.hideProjects": "隐藏项目名称",
+      "share.copyPng": "复制 PNG",
+      "share.downloadPng": "下载 PNG",
+      "share.allTime": "全部时间",
+      "share.lastWin": "最近 {win}",
+      "share.hostPrefix": "主机: {host}",
+      "share.allHosts": "所有活跃主机",
+      "share.timeSub1": "估算 · {turns} + {builtin} 次内置",
+      "share.timeSub2": "{spawnMs}ms/启动 · {turnS}秒/轮",
+      "share.moneySub1": "估算 · 约 {tok} 输入 tok · {preset}",
+      "share.moneySub2": "${rate}/M 输入 tokens",
+      "share.moneySub2Turns": "${rate}/M · {turnKTok}K tok/轮",
+      "share.turnsSub1": "{cmds} / {batches}",
+      "share.footerHosts": "主机: {hosts}",
+      "share.footerDefault": "本地 Windows MCP Shell + 网页统计",
+      "share.footerRight": "fastsh · 100% 本地",
+      "toast.diagOk": "已记录自检结果",
+      "toast.diagFail": "自检失败: {msg}",
+      "toast.copiedCmd": "已复制命令",
+      "toast.copyUnavail": "当前浏览器不支持复制",
+      "toast.resetConfirm": "确定重置本地 fastsh 统计日志吗？",
+      "toast.resetOk": "统计日志已重置",
+      "toast.resetFail": "重置失败: {msg}",
+      "toast.stopped": "仪表盘服务已停止",
+      "toast.stopFail": "停止失败: {msg}",
+      "toast.pngCopied": "PNG 已复制到剪贴板",
+      "toast.pngBlocked": "复制 PNG 被阻止 — 请使用下载 PNG",
+      "unit.turn": "{n} 轮",
+      "unit.cmd": "{n} 条",
+      "unit.command": "{n} 条命令",
+      "unit.batch": "{n} 个批次",
+      "unit.run": "{n} 次",
+      "unit.web": "{n} 次网页抓取"
+    }
+  });
+
+  function sanitizeLocaleTag(tag, fallback) {
+    if (typeof tag === "string" && tag.trim()) {
+      const normalized = tag.trim().replace(/_/g, "-");
+      try {
+        const canon = Intl.getCanonicalLocales(normalized);
+        if (canon && canon.length > 0) return canon[0];
+      } catch (_) {}
+    }
+    return fallback;
+  }
+
+  function registerCustomLocales(packs) {
+    if (!Array.isArray(packs)) return;
+    const sel = $("langSel");
+    for (const pack of packs) {
+      if (!pack || typeof pack !== "object") continue;
+      const code = typeof pack.code === "string" ? pack.code.trim().toLowerCase() : "";
+      if (!/^[a-z][a-z0-9_-]{1,15}$/.test(code) || RESERVED_LANG_CODES.has(code)) continue;
+      const src = pack.strings;
+      if (!src || typeof src !== "object" || Array.isArray(src)) continue;
+
+      const clean = Object.create(null);
+      let count = 0;
+      for (const k of Object.keys(src)) {
+        if (!Object.prototype.hasOwnProperty.call(I18N.en, k) && !SINGLE_UNIT_KEYS.has(k)) continue;
+        const v = src[k];
+        if (typeof v === "string" && v.length <= 1024) {
+          clean[k] = v;
+          count += 1;
+        }
+      }
+      if (count === 0) continue;
+
+      const isBuiltin = BUILTIN_LANGS.has(code);
+      if (isBuiltin && I18N[code]) {
+        const merged = Object.assign(Object.create(null), I18N[code]);
+        for (const k of Object.keys(clean)) merged[k] = clean[k];
+        I18N[code] = merged;
+      } else {
+        I18N[code] = clean;
+      }
+      SUPPORTED_LANGS.add(code);
+      const baseLoc = LANG_LOCALES[code] || "en-US";
+      LANG_LOCALES[code] = sanitizeLocaleTag(pack.locale || code, baseLoc);
+
+      const labelRaw = typeof pack.name === "string" && pack.name.trim()
+        ? pack.name.trim().slice(0, 40)
+        : code.toUpperCase();
+      if (sel) {
+        const existing = Array.from(sel.options).find(o => o.value === code);
+        if (existing) {
+          existing.textContent = isBuiltin ? `${existing.textContent.replace(/ \(custom\)$/, "")} (custom)` : labelRaw;
+        } else {
+          const opt = document.createElement("option");
+          opt.value = code;
+          opt.textContent = labelRaw;
+          sel.appendChild(opt);
+        }
+      }
+    }
+  }
+
+  function normalizeLang(raw) {
+    if (!raw) return null;
+    const norm = String(raw).trim().toLowerCase().replace(/_/g, "-");
+    if (!norm) return null;
+    if (SUPPORTED_LANGS.has(norm)) return norm;
+    const alt = norm.replace(/-/g, "_");
+    if (SUPPORTED_LANGS.has(alt)) return alt;
+    const base = norm.split("-")[0];
+    return SUPPORTED_LANGS.has(base) ? base : null;
+  }
+
+  function detectDefaultLang() {
+    const saved = normalizeLang(lsGet("fastsh_lang", ""));
+    if (saved) return saved;
+    const nav = normalizeLang(navigator.language || (navigator.languages && navigator.languages[0]) || "");
+    return nav || "en";
+  }
+
+  function activeLocale() {
+    return LANG_LOCALES[st.lang] || "en-US";
+  }
+
+  function tr(key, vars) {
+    const dict = I18N[st.lang] || I18N.en;
+    const tpl = Object.prototype.hasOwnProperty.call(dict, key)
+      ? dict[key]
+      : (Object.prototype.hasOwnProperty.call(I18N.en, key) ? I18N.en[key] : key);
+    if (!vars) return tpl;
+    return tpl.replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) =>
+      Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k]) : m
+    );
+  }
+
+  function fmtUnit(unitKey, n) {
+    const num = Math.round(Number(n) || 0);
+    const suffix = num === 1 ? "one" : "many";
+    const dict = I18N[st.lang] || I18N.en;
+    const pluralKey = `unit.${unitKey}.${suffix}`;
+    if (Object.prototype.hasOwnProperty.call(dict, pluralKey)) {
+      return tr(pluralKey, { n: fmtInt(num) });
+    }
+    const singleKey = `unit.${unitKey}`;
+    if (Object.prototype.hasOwnProperty.call(dict, singleKey)) {
+      return tr(singleKey, { n: fmtInt(num) });
+    }
+    return tr(pluralKey, { n: fmtInt(num) });
+  }
+
+  function applyStaticI18n() {
+    document.querySelectorAll("[data-i18n]").forEach(el => {
+      const k = el.dataset.i18n;
+      if (k) el.textContent = tr(k);
+    });
+    document.querySelectorAll("[data-i18n-title]").forEach(el => {
+      const k = el.dataset.i18nTitle;
+      if (k) el.title = tr(k);
+    });
+    document.querySelectorAll("[data-i18n-aria]").forEach(el => {
+      const k = el.dataset.i18nAria;
+      if (k) el.setAttribute("aria-label", tr(k));
+    });
+  }
+
+  function applyLang(lang, persist = true) {
+    const norm = normalizeLang(lang) || "en";
+    st.lang = norm;
+    document.documentElement.lang = norm.replace(/_/g, "-");
+    const sel = $("langSel");
+    if (sel) sel.value = norm;
+    if (persist) lsSet("fastsh_lang", norm);
+    applyStaticI18n();
+    setLiveStatus(st.liveOk !== false);
+    if (st.snap) {
+      renderAll();
+      if ($("estPopover").classList.contains("open")) renderPopoverInputs();
+      if ($("shareModal").classList.contains("open")) drawShareCard();
+    }
+  }
 
   const PRESETS = [
     { id: "gemini",  label: "Gemini",  rate: 1.25 },
@@ -1239,6 +1839,8 @@
     win: lsGet("fastsh_win", "24h"),
     chartMode: lsGet("fastsh_chart", "data"),
     theme: lsGet("fastsh_theme", "dark"),
+    lang: "en",
+    liveOk: true,
     client: null,
     project: null,
     tab: "hosts",
@@ -1281,7 +1883,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function fmtBytes(n) {
@@ -1300,11 +1903,7 @@
   }
 
   function fmtInt(n) {
-    return Math.round(Number(n) || 0).toLocaleString();
-  }
-
-  function plural(n, singular, pluralWord) {
-    return `${fmtInt(n)} ${Math.round(Number(n) || 0) === 1 ? singular : pluralWord}`;
+    return Math.round(Number(n) || 0).toLocaleString(activeLocale());
   }
 
   function fmtMs(ms) {
@@ -1335,11 +1934,11 @@
   function fmtAgo(tsMs, nowMs) {
     if (!tsMs) return "—";
     const diff = Math.max(0, Math.round((nowMs - tsMs) / 1000));
-    if (diff < 5) return "just now";
-    if (diff < 60) return `${diff}s ago`;
-    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-    return `${Math.floor(diff / 86400)}d ago`;
+    if (diff < 5) return tr("ago.now");
+    if (diff < 60) return tr("ago.s", { n: diff });
+    if (diff < 3600) return tr("ago.m", { n: Math.floor(diff / 60) });
+    if (diff < 86400) return tr("ago.h", { n: Math.floor(diff / 3600) });
+    return tr("ago.d", { n: Math.floor(diff / 86400) });
   }
 
   function activeRate() {
@@ -1349,7 +1948,7 @@
   }
 
   function activePresetLabel() {
-    if (st.preset === "custom") return "Custom";
+    if (st.preset === "custom") return tr("est.custom");
     const p = PRESETS.find(x => x.id === st.preset);
     return p ? p.label : "Gemini";
   }
@@ -1473,10 +2072,11 @@
   }
 
   function setLiveStatus(ok) {
+    st.liveOk = ok;
     const dot = $("liveDot");
     dot.classList.toggle("dot-live", ok);
     dot.classList.toggle("dot-err", !ok);
-    $("liveBrand").title = ok ? "Live · polling every 1.5s" : "Server disconnected";
+    $("liveBrand").title = ok ? tr("live.active") : tr("live.disconnected");
   }
 
   function renderFilterAndAlerts(snap) {
@@ -1502,7 +2102,7 @@
       const dot = $("alertRibbonDot");
       dot.className = "dot " + (hasErr ? "dot-err" : hasWarn ? "dot-warn" : "dot-muted");
       const top = alerts[0];
-      const prefix = alerts.length === 1 ? "1 alert" : `${alerts.length} alerts`;
+      const prefix = alerts.length === 1 ? tr("alert.countOne") : tr("alert.countMany", { n: alerts.length });
       $("alertRibbonText").innerHTML = `<strong>${esc(prefix)}</strong> · ${esc(top.title)}`;
       ribbon.classList.add("open");
     } else {
@@ -1511,16 +2111,16 @@
 
     const alertsTabBtn = $("alertsTabBtn");
     alertsTabBtn.innerHTML = alerts.length > 0
-      ? `<span class="dot ${alerts.some(a => a.severity === "error") ? "dot-err" : "dot-warn"}"></span>Alerts (${alerts.length})`
-      : "Alerts";
+      ? `<span class="dot ${alerts.some(a => a.severity === "error") ? "dot-err" : "dot-warn"}"></span>${esc(tr("alert.tabWithCount", { n: alerts.length }))}`
+      : esc(tr("tab.alerts"));
   }
 
   function renderColdStart(snap) {
     const agents = snap.agents || [];
     $("coldHosts").innerHTML = agents.map(a => {
       const cls = a.configured ? "dot-live" : a.detected ? "dot-warn" : "dot-muted";
-      const txt = a.configured ? "configured" : a.detected ? "detected" : "not found";
-      return `<div class="cold-host"><span class="dot ${cls}"></span><span>${esc(a.name)}</span><span style="color:var(--ink-3)">(${txt})</span></div>`;
+      const txt = a.configured ? tr("status.configured") : a.detected ? tr("status.detected") : tr("status.notFound");
+      return `<div class="cold-host"><span class="dot ${cls}"></span><span>${esc(a.name)}</span><span style="color:var(--ink-3)">(${esc(txt)})</span></div>`;
     }).join("");
   }
 
@@ -1530,16 +2130,30 @@
 
     // 1. TIME SAVED
     $("heroTime").textContent = fmtDurationSec(est.timeSec);
-    $("heroTimeSub1").textContent = `${plural(t.turns_avoided, "turn", "turns")} · ${fmtInt(t.builtin_jobs)} built-in`;
-    $("heroTimeCell").title = `Est. (${Math.round(st.spawnMs)}ms/spawn · ${st.turnS}s/turn)`;
+    $("heroTimeSub1").textContent = tr("hero.timeSub", {
+      turns: fmtUnit("turn", t.turns_avoided),
+      builtin: fmtInt(t.builtin_jobs)
+    });
+    $("heroTimeCell").title = tr("hero.timeTip", {
+      spawnMs: Math.round(st.spawnMs),
+      turnS: st.turnS
+    });
 
     // 2. MONEY SAVED
     $("heroMoney").textContent = fmtMoney(est.moneyUsd);
-    $("heroMoneyPrefix").textContent = `~${fmtTok(est.tokens)} tok · `;
+    $("heroMoneyPrefix").textContent = tr("hero.moneyPrefix", { tok: fmtTok(est.tokens) });
     $("estTrigger").textContent = `${activePresetLabel()} ▾`;
     $("heroMoney").title = est.turnTokens > 0
-      ? `Est. @ $${est.rate.toFixed(2)}/M · ${fmtTok(est.trimmedTokens)} trimmed + ${fmtTok(est.turnTokens)} turn tok (${st.turnKTok}K/turn)`
-      : `Est. @ $${est.rate.toFixed(2)}/M · ${fmtTok(est.trimmedTokens)} trimmed tok`;
+      ? tr("hero.moneyTipTurns", {
+          rate: est.rate.toFixed(2),
+          trimmed: fmtTok(est.trimmedTokens),
+          turnTok: fmtTok(est.turnTokens),
+          turnKTok: st.turnKTok
+        })
+      : tr("hero.moneyTipTrim", {
+          rate: est.rate.toFixed(2),
+          trimmed: fmtTok(est.trimmedTokens)
+        });
 
     // 3. CONTEXT SAVED
     const rawB = Number(t.effective_raw_b) || 0;
@@ -1562,7 +2176,7 @@
       $("barShell").style.width = "0%";
       $("barSent").style.width = "0%";
     }
-    $("heroCtxSub1").textContent = `${fmtBytes(savedB)} trimmed`;
+    $("heroCtxSub1").textContent = tr("hero.ctxSub", { bytes: fmtBytes(savedB) });
     $("heroCtxCell").title = `${fmtBytes(rawB)} → ${fmtBytes(sentB)}`;
 
     // 4. TURNS SAVED
@@ -1572,14 +2186,17 @@
     const medMs = Math.round(Number(t.median_ms) || 0);
 
     $("heroTurns").textContent = fmtInt(t.turns_avoided);
-    $("heroTurnsSub1").textContent = `${plural(cmds, "command", "commands")} · ${plural(batches, "batch", "batches")}`;
-    $("heroTurnsCell").title = `${builtinPct}% native · ${medMs}ms median`;
+    $("heroTurnsSub1").textContent = tr("hero.turnsSub", {
+      cmds: fmtUnit("command", cmds),
+      batches: fmtUnit("batch", batches)
+    });
+    $("heroTurnsCell").title = tr("hero.turnsTip", { pct: builtinPct, med: medMs });
   }
 
   function renderHostsTab(snap) {
     const clients = snap.by_client || [];
     if (clients.length === 0) {
-      $("tabHosts").innerHTML = `<div class="empty-note">No host activity recorded in this window.</div>`;
+      $("tabHosts").innerHTML = `<div class="empty-note">${esc(tr("hosts.empty"))}</div>`;
       return;
     }
 
@@ -1589,13 +2206,17 @@
     const rows = clients.map(c => {
       const cls = c.events > 0 ? "dot-live" : c.configured ? "dot-live" : c.detected ? "dot-warn" : "dot-muted";
       const statusTxt = c.events > 0 ? fmtAgo(c.last_seen_ms, snap.now_ms)
-        : c.configured ? "configured"
-        : c.detected ? "detected"
-        : "not found";
+        : c.configured ? tr("status.configured")
+        : c.detected ? tr("status.detected")
+        : tr("status.notFound");
       const selected = st.client === c.id;
       const metric = useSaved ? (Number(c.bytes_saved) || 0) : (Number(c.commands) || 0);
       const fillPct = metric > 0 ? Math.max(3, Math.round((metric / maxMetric) * 100)) : 0;
-      const tip = `${plural(c.events, "run", "runs")} · ${c.events > 0 ? fmtMs(c.avg_ms) + " avg" : "idle"} · ${fmtInt(c.failed)} failed`;
+      const tip = tr("hosts.tip", {
+        runs: fmtUnit("run", c.events),
+        avg: c.events > 0 ? tr("hosts.avg", { ms: fmtMs(c.avg_ms) }) : tr("hosts.idle"),
+        failed: fmtInt(c.failed)
+      });
       return `
         <div class="prop-row${selected ? " selected" : ""}" data-client-row="${esc(c.id)}" title="${esc(tip)}">
           <div class="prop-fill" style="width:${fillPct}%"></div>
@@ -1605,7 +2226,7 @@
             <span class="prop-sub">${esc(statusTxt)}</span>
           </div>
           <div class="prop-right">
-            <span class="prop-sub">${plural(c.commands, "cmd", "cmds")} · ${plural(c.turns_avoided, "turn", "turns")}</span>
+            <span class="prop-sub">${esc(tr("hosts.sub", { cmds: fmtUnit("cmd", c.commands), turns: fmtUnit("turn", c.turns_avoided) }))}</span>
             <span class="prop-val">${fmtBytes(c.bytes_saved)}</span>
           </div>
         </div>
@@ -1626,7 +2247,7 @@
   function renderProjectsTab(snap) {
     const projs = snap.by_project || [];
     if (projs.length === 0) {
-      $("tabProjects").innerHTML = `<div class="empty-note">No project telemetry in this window.</div>`;
+      $("tabProjects").innerHTML = `<div class="empty-note">${esc(tr("projects.empty"))}</div>`;
       return;
     }
 
@@ -1640,16 +2261,20 @@
       const selected = st.project === p.project;
       const metric = useSaved ? saved : (Number(p.commands) || 0);
       const fillPct = metric > 0 ? Math.max(3, Math.round((metric / maxMetric) * 100)) : 0;
-      const tip = `${fmtBytes(p.sent_b)} sent · ${fmtMs(p.avg_ms)} avg · ${p.fail_pct.toFixed(0)}% failed`;
+      const tip = tr("projects.tip", {
+        sent: fmtBytes(p.sent_b),
+        avg: fmtMs(p.avg_ms),
+        fail: p.fail_pct.toFixed(0)
+      });
       return `
         <div class="prop-row${selected ? " selected" : ""}" data-proj-row="${esc(p.project)}" title="${esc(tip)}">
           <div class="prop-fill" style="width:${fillPct}%"></div>
           <div class="prop-left">
-            <span class="prop-name">${esc(p.project || "(default)")}</span>
-            <span class="prop-sub">${plural(p.events, "run", "runs")}</span>
+            <span class="prop-name">${esc(p.project || tr("projects.default"))}</span>
+            <span class="prop-sub">${esc(fmtUnit("run", p.events))}</span>
           </div>
           <div class="prop-right">
-            <span class="prop-sub">${plural(p.commands, "cmd", "cmds")} · ${trimPct}% trimmed</span>
+            <span class="prop-sub">${esc(tr("projects.sub", { cmds: fmtUnit("cmd", p.commands), pct: trimPct }))}</span>
             <span class="prop-val">${fmtBytes(saved)}</span>
           </div>
         </div>
@@ -1668,12 +2293,12 @@
   }
 
   const TRACE_CATEGORIES = [
-    { id: "all",    label: "All" },
-    { id: "search", label: "Search & Read" },
-    { id: "build",  label: "Build & Test" },
-    { id: "web",    label: "Web" },
-    { id: "git",    label: "Git" },
-    { id: "shell",  label: "Shell" }
+    { id: "all",    key: "cat.all" },
+    { id: "search", key: "cat.search" },
+    { id: "build",  key: "cat.build" },
+    { id: "web",    key: "cat.web" },
+    { id: "git",    key: "cat.git" },
+    { id: "shell",  key: "cat.shell" }
   ];
   const WEB_OPS = new Set(["fetch", "websearch", "curl", "wget"]);
   const BUILD_OPS = new Set([
@@ -1702,9 +2327,10 @@
       "hermes": "Hermes",
       "opencode": "OpenCode",
       "muse": "Muse",
+      "pi": "Pi",
       "cli": "CLI"
     };
-    return map[id] || "Other";
+    return map[id] || tr("client.other");
   }
 
   function classifyTraceEvent(ev) {
@@ -1718,7 +2344,7 @@
 
   function categoryLabel(id) {
     const c = TRACE_CATEGORIES.find(x => x.id === id);
-    return c ? c.label : "Shell";
+    return c ? tr(c.key) : tr("cat.shell");
   }
 
   function traceId(ev) {
@@ -1727,33 +2353,43 @@
 
   function summarizeTrace(ev) {
     const ops = Array.isArray(ev.ops) && ev.ops.length > 0 ? ev.ops.slice(0, 3).join(", ") : ev.tool;
-    if (ev.dag) return `DAG batch · ${ev.jobs} jobs (${ops})`;
-    if (ev.jobs > 1) return `batch · ${ev.jobs} cmds (${ops})`;
+    if (ev.dag) return tr("trace.dag", { n: ev.jobs, ops });
+    if (ev.jobs > 1) return tr("trace.batch", { n: ev.jobs, ops });
     return ops;
   }
 
   function plainTraceDetail(ev) {
     const parts = [];
     const totalJobs = Number(ev.jobs) || 1;
-    parts.push(`${totalJobs} ${totalJobs === 1 ? "command" : "commands"} (${ev.builtin || 0} built-in, ${ev.external || 0} external)`);
+    parts.push(tr("trace.detailCmds", {
+      total: fmtUnit("command", totalJobs),
+      builtin: ev.builtin || 0,
+      external: ev.external || 0
+    }));
     if (ev.web_hits > 0) {
-      parts.push(`${ev.web_hits} web ${ev.web_hits === 1 ? "fetch" : "fetches"} (${ev.web_cached || 0} cached)`);
+      parts.push(tr("trace.detailWeb", {
+        hits: fmtUnit("web", ev.web_hits),
+        cached: ev.web_cached || 0
+      }));
     }
     if (ev.failed > 0 || ev.timed_out > 0) {
-      parts.push(`${ev.failed || 0} failed, ${ev.timed_out || 0} timed out`);
+      parts.push(tr("trace.detailFail", {
+        failed: ev.failed || 0,
+        timedOut: ev.timed_out || 0
+      }));
     } else {
-      parts.push("succeeded");
+      parts.push(tr("trace.detailOk"));
     }
-    if (ev.spilled) parts.push("output spilled to file");
-    if (ev.host_spill_risk) parts.push("exceeded 10 KB host inline threshold");
-    if (ev.slowest_op) parts.push(`slowest step: ${ev.slowest_op} (${fmtMs(ev.slowest_ms || ev.ms)})`);
+    if (ev.spilled) parts.push(tr("trace.detailSpilled"));
+    if (ev.host_spill_risk) parts.push(tr("trace.detailHostSpill"));
+    if (ev.slowest_op) parts.push(tr("trace.detailSlowest", { op: ev.slowest_op, ms: fmtMs(ev.slowest_ms || ev.ms) }));
     return parts.join(" · ");
   }
 
   function renderTraceTab(snap) {
     const recent = snap.recent || [];
     if (recent.length === 0) {
-      $("tabTrace").innerHTML = `<div class="empty-note">No recent tool runs in this window.</div>`;
+      $("tabTrace").innerHTML = `<div class="empty-note">${esc(tr("trace.empty"))}</div>`;
       return;
     }
 
@@ -1767,7 +2403,7 @@
 
     const catBar = TRACE_CATEGORIES
       .filter(c => c.id === "all" || (counts[c.id] || 0) > 0)
-      .map(c => `<button type="button" class="cat-pill${st.traceCat === c.id ? " active" : ""}" data-trace-cat="${c.id}">${c.label} (${counts[c.id] || 0})</button>`)
+      .map(c => `<button type="button" class="cat-pill${st.traceCat === c.id ? " active" : ""}" data-trace-cat="${c.id}">${esc(tr(c.key))} (${counts[c.id] || 0})</button>`)
       .join("");
 
     const shown = st.traceCat === "all" ? tagged : tagged.filter(item => item.cat === st.traceCat);
@@ -1779,7 +2415,7 @@
       const dotCls = hasIssue ? "dot-err" : ev.host_spill_risk ? "dot-warn" : "dot-live";
       return `
         <tr class="hair-row-click" data-trace-id="${esc(id)}">
-          <td><span class="status-inline"><span class="dot ${dotCls}"></span><span>${fmtAgo(ev.ts, snap.now_ms)}</span></span></td>
+          <td><span class="status-inline"><span class="dot ${dotCls}"></span><span>${esc(fmtAgo(ev.ts, snap.now_ms))}</span></span></td>
           <td><span class="cat-tag">${esc(categoryLabel(cat))}</span></td>
           <td class="primary-cell">${esc(clientLabel(ev.client))} <span style="color:var(--ink-2);font-weight:400">· ${esc(summarizeTrace(ev))}</span></td>
           <td class="num">${fmtBytes(ev.effective_raw_b)} → ${fmtBytes(ev.sent_b)}</td>
@@ -1796,11 +2432,11 @@
       <table class="hair-table">
         <thead>
           <tr>
-            <th>Time</th>
-            <th>Category</th>
-            <th>Activity</th>
-            <th class="num">Context</th>
-            <th class="num">Latency</th>
+            <th>${esc(tr("trace.colTime"))}</th>
+            <th>${esc(tr("trace.colCategory"))}</th>
+            <th>${esc(tr("trace.colActivity"))}</th>
+            <th class="num">${esc(tr("trace.colContext"))}</th>
+            <th class="num">${esc(tr("trace.colLatency"))}</th>
           </tr>
         </thead>
         <tbody>${rows}</tbody>
@@ -1828,7 +2464,7 @@
   function renderAlertsTab(snap) {
     const alerts = snap.alerts || [];
     if (alerts.length === 0) {
-      $("tabAlerts").innerHTML = `<div class="empty-note">All clear — no host blindspots, spill risks, or failing loops detected.</div>`;
+      $("tabAlerts").innerHTML = `<div class="empty-note">${esc(tr("alert.allClear"))}</div>`;
       return;
     }
 
@@ -1852,23 +2488,24 @@
     const el = $("chartLegend");
     if (st.chartMode === "data") {
       el.innerHTML = `
-        <span class="legend-item"><span class="swatch" style="background:var(--signal)"></span>Bytes saved</span>
-        <span class="legend-item"><span class="swatch" style="background:var(--steel)"></span>Bytes sent</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--signal)"></span>${esc(tr("chart.legendSaved"))}</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--steel)"></span>${esc(tr("chart.legendSent"))}</span>
       `;
     } else {
       el.innerHTML = `
-        <span class="legend-item"><span class="swatch" style="background:var(--signal)"></span>Turns saved</span>
-        <span class="legend-item"><span class="swatch" style="background:var(--steel)"></span>Commands</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--signal)"></span>${esc(tr("chart.legendTurns"))}</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--steel)"></span>${esc(tr("chart.legendCmds"))}</span>
       `;
     }
   }
 
   function fmtBucketTime(ms, win) {
     const d = new Date(ms);
+    const loc = activeLocale();
     if (win === "24h") {
-      return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+      return d.toLocaleTimeString(loc, { hour: "2-digit", minute: "2-digit", hour12: false });
     }
-    return d.toLocaleDateString([], { month: "short", day: "numeric" });
+    return d.toLocaleDateString(loc, { month: "short", day: "numeric" });
   }
 
   function drawTimeline() {
@@ -1986,16 +2623,20 @@
       const b = buckets[st.hoverIdx];
       const lbl = fmtBucketTime(b.start_ms, snap.window);
       if (st.chartMode === "data") {
-        readout.textContent = `${lbl} · ${fmtBytes(b.bytes_saved)} saved · ${fmtBytes(b.sent_b)} sent · ${b.commands} cmds`;
+        readout.textContent = tr("chart.hoverData", {
+          lbl, saved: fmtBytes(b.bytes_saved), sent: fmtBytes(b.sent_b), cmds: b.commands
+        });
       } else {
-        readout.textContent = `${lbl} · ${b.turns_avoided} turns saved · ${b.commands} cmds · ${b.failures} failures`;
+        readout.textContent = tr("chart.hoverCmds", {
+          lbl, turns: b.turns_avoided, cmds: b.commands, fails: b.failures
+        });
       }
       readout.style.color = cssVar("--ink");
     } else {
       const t = snap.totals || {};
       readout.textContent = st.chartMode === "data"
-        ? `Window total: ${fmtBytes(t.bytes_saved)} saved · ${fmtBytes(t.sent_b)} sent`
-        : `Window total: ${fmtInt(t.turns_avoided)} turns saved · ${fmtInt(t.commands)} cmds`;
+        ? tr("chart.totalData", { saved: fmtBytes(t.bytes_saved), sent: fmtBytes(t.sent_b) })
+        : tr("chart.totalCmds", { turns: fmtInt(t.turns_avoided), cmds: fmtInt(t.commands) });
       readout.style.color = ink2;
     }
   }
@@ -2085,9 +2726,9 @@
     ctx.textAlign = "left";
     ctx.fillText("fastsh", 76, 66);
 
-    const winLabel = snap.window === "all" ? "All time" : `Last ${snap.window}`;
-    const stamp = new Date().toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" });
-    const hostTxt = st.client ? `Host: ${st.client}` : "All active hosts";
+    const winLabel = snap.window === "all" ? tr("share.allTime") : tr("share.lastWin", { win: snap.window });
+    const stamp = new Date().toLocaleDateString(activeLocale(), { year: "numeric", month: "short", day: "numeric" });
+    const hostTxt = st.client ? tr("share.hostPrefix", { host: st.client }) : tr("share.allHosts");
     const rightMeta = (!hideProj && st.project) ? `${hostTxt} · ${st.project} · ${winLabel} · ${stamp}` : `${hostTxt} · ${winLabel} · ${stamp}`;
     ctx.fillStyle = "#9A9DA6";
     ctx.font = `400 15px ${UI_FONT}`;
@@ -2111,37 +2752,37 @@
     const cells = [
       {
         x: 72, y: 144,
-        label: "Time saved",
+        label: tr("hero.timeSaved"),
         val: fmtDurationSec(est.timeSec),
         color: "#F2F2F0",
-        sub1: `Est. · ${plural(t.turns_avoided, "turn", "turns")} + ${fmtInt(t.builtin_jobs)} built-in`,
-        sub2: `${Math.round(st.spawnMs)}ms/spawn · ${st.turnS}s/turn`
+        sub1: tr("share.timeSub1", { turns: fmtUnit("turn", t.turns_avoided), builtin: fmtInt(t.builtin_jobs) }),
+        sub2: tr("share.timeSub2", { spawnMs: Math.round(st.spawnMs), turnS: st.turnS })
       },
       {
         x: 636, y: 144,
-        label: "Money saved",
+        label: tr("hero.moneySaved"),
         val: fmtMoney(est.moneyUsd),
         color: "#F2F2F0",
-        sub1: `Est. · ~${fmtTok(est.tokens)} input tok · ${activePresetLabel()}`,
+        sub1: tr("share.moneySub1", { tok: fmtTok(est.tokens), preset: activePresetLabel() }),
         sub2: st.turnKTok > 0
-          ? `$${est.rate.toFixed(2)}/M · ${st.turnKTok}K tok/turn`
-          : `$${est.rate.toFixed(2)}/M input tokens`
+          ? tr("share.moneySub2Turns", { rate: est.rate.toFixed(2), turnKTok: st.turnKTok })
+          : tr("share.moneySub2", { rate: est.rate.toFixed(2) })
       },
       {
         x: 72, y: 360,
-        label: "Context saved",
+        label: tr("hero.contextSaved"),
         val: `${pct}%`,
         color: "#E85D26",
-        sub1: `${fmtBytes(savedB)} trimmed`,
+        sub1: tr("hero.ctxSub", { bytes: fmtBytes(savedB) }),
         sub2: `${fmtBytes(rawB)} → ${fmtBytes(sentB)}`
       },
       {
         x: 636, y: 360,
-        label: "Turns saved",
+        label: tr("hero.turnsSaved"),
         val: fmtInt(t.turns_avoided),
         color: "#F2F2F0",
-        sub1: `${plural(t.commands, "command", "commands")} in ${plural(t.batches, "batch", "batches")}`,
-        sub2: `${Math.round(t.builtin_pct || 0)}% native · ${Math.round(t.median_ms || 0)}ms median`
+        sub1: tr("share.turnsSub1", { cmds: fmtUnit("command", t.commands), batches: fmtUnit("batch", t.batches) }),
+        sub2: tr("hero.turnsTip", { pct: Math.round(t.builtin_pct || 0), med: Math.round(t.median_ms || 0) })
       }
     ];
 
@@ -2169,7 +2810,7 @@
 
     // Footer
     const activeHosts = (snap.by_client || []).filter(c => c.events > 0).map(c => c.name || c.id);
-    const footerLeft = activeHosts.length > 0 ? `Hosts: ${activeHosts.join(", ")}` : "Local Windows MCP shell + web telemetry";
+    const footerLeft = activeHosts.length > 0 ? tr("share.footerHosts", { hosts: activeHosts.join(", ") }) : tr("share.footerDefault");
     ctx.fillStyle = "#5E626E";
     ctx.font = `400 14px ${UI_FONT}`;
     ctx.textBaseline = "middle";
@@ -2177,7 +2818,7 @@
     ctx.fillText(footerLeft, 56, 574);
 
     ctx.textAlign = "right";
-    ctx.fillText("fastsh · 100% local", W - 56, 574);
+    ctx.fillText(tr("share.footerRight"), W - 56, 574);
   }
 
   function renderAll() {
@@ -2225,6 +2866,10 @@
 
     document.querySelectorAll(".detail-tab").forEach(btn => {
       btn.addEventListener("click", () => setTab(btn.dataset.tab));
+    });
+
+    $("langSel").addEventListener("change", e => {
+      applyLang(e.target.value, true);
     });
 
     $("themeBtn").addEventListener("click", () => {
@@ -2325,10 +2970,10 @@
       if (btn) btn.disabled = true;
       try {
         await postApi("/api/selftest");
-        showToast("Self-diagnostic recorded");
+        showToast(tr("toast.diagOk"));
         await refresh(true);
       } catch (err) {
-        showToast(`Diagnostic failed: ${err.message}`);
+        showToast(tr("toast.diagFail", { msg: err.message }));
       } finally {
         if (btn) btn.disabled = false;
       }
@@ -2343,9 +2988,9 @@
     $("copyInstallBtn").addEventListener("click", async () => {
       try {
         await navigator.clipboard.writeText("fastsh install --with-rules");
-        showToast("Copied command");
+        showToast(tr("toast.copiedCmd"));
       } catch (_) {
-        showToast("Copy unavailable in this browser");
+        showToast(tr("toast.copyUnavail"));
       }
     });
 
@@ -2358,14 +3003,14 @@
 
     $("menuResetBtn").addEventListener("click", async () => {
       $("moreMenu").classList.remove("open");
-      if (!confirm("Reset local fastsh metrics ledger?")) return;
+      if (!confirm(tr("toast.resetConfirm"))) return;
       try {
         await postApi("/api/reset");
         st.expandedTrace.clear();
-        showToast("Ledger reset");
+        showToast(tr("toast.resetOk"));
         await refresh(true);
       } catch (err) {
-        showToast(`Reset failed: ${err.message}`);
+        showToast(tr("toast.resetFail", { msg: err.message }));
       }
     });
 
@@ -2375,9 +3020,9 @@
         await postApi("/api/stop");
         clearInterval(st.pollTimer);
         setLiveStatus(false);
-        showToast("Dashboard server stopped");
+        showToast(tr("toast.stopped"));
       } catch (err) {
-        showToast(`Stop failed: ${err.message}`);
+        showToast(tr("toast.stopFail", { msg: err.message }));
       }
     });
 
@@ -2406,9 +3051,9 @@
         const blob = await new Promise(res => $("shareCanvas").toBlob(res, "image/png"));
         if (!blob || !navigator.clipboard || !window.ClipboardItem) throw new Error("Clipboard image unsupported");
         await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-        showToast("PNG copied to clipboard");
+        showToast(tr("toast.pngCopied"));
       } catch (_) {
-        showToast("Copy PNG blocked — use Download PNG");
+        showToast(tr("toast.pngBlocked"));
       }
     });
 
@@ -2485,7 +3130,9 @@
   }
 
   // Init
+  registerCustomLocales(CUSTOM_LOCALES);
   applyTheme(st.theme);
+  applyLang(detectDefaultLang(), false);
   document.querySelectorAll(".win-btn").forEach(btn => {
     btn.classList.toggle("active", btn.dataset.win === st.win);
   });

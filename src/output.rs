@@ -133,21 +133,267 @@ pub fn strip_ansi(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-pub(crate) fn is_critical_signal_line(trimmed: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SignalLevel {
+    None,
+    Warning,
+    Error,
+}
+
+fn contains_keyword_outside_zero_count(lower: &str, kw: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(kw) {
+        let pos = start + rel;
+        let after = pos + kw.len();
+
+        // Ignore `<standalone '0'> <kw>` (e.g. "0 failed", "0 errors") while keeping "10 failed".
+        let mut preceded_by_zero = false;
+        let mut p = pos;
+        while p > 0 && (bytes[p - 1] == b' ' || bytes[p - 1] == b'\t') {
+            p -= 1;
+        }
+        if p > 0 && bytes[p - 1] == b'0' {
+            let before_zero_is_boundary = p < 2 || !bytes[p - 2].is_ascii_alphanumeric();
+            if before_zero_is_boundary {
+                preceded_by_zero = true;
+            }
+        }
+
+        // Ignore `<kw>[s][:|=] <standalone '0'>` (e.g. "Errors: 0", "failed: 0").
+        let mut followed_by_zero = false;
+        let mut q = after;
+        if q < bytes.len() && bytes[q] == b's' {
+            q += 1;
+        }
+        if q < bytes.len() && (bytes[q] == b':' || bytes[q] == b'=') {
+            q += 1;
+            while q < bytes.len() && (bytes[q] == b' ' || bytes[q] == b'\t') {
+                q += 1;
+            }
+            if q < bytes.len() && bytes[q] == b'0' {
+                let after_zero_is_boundary =
+                    q + 1 >= bytes.len() || !bytes[q + 1].is_ascii_alphanumeric();
+                if after_zero_is_boundary {
+                    followed_by_zero = true;
+                }
+            }
+        }
+
+        if !preceded_by_zero && !followed_by_zero {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn contains_cjk_error_outside_zero(trimmed: &str, kw: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = trimmed[start..].find(kw) {
+        let pos = start + rel;
+        let before = trimmed[..pos].trim_end();
+        let zero_prefixed = before
+            .strip_suffix('0')
+            .is_some_and(|rest| rest.chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric()))
+            || before
+                .strip_suffix("0个")
+                .is_some_and(|rest| {
+                    rest.chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric())
+                })
+            || before.ends_with('无')
+            || before.ends_with("没有");
+        if !zero_prefixed {
+            return true;
+        }
+        start = pos + kw.len();
+    }
+    false
+}
+
+fn is_build_chatter_shape(trimmed: &str, lower: &str) -> bool {
+    let prefix_match = trimmed.starts_with("Compiling ")
+        || trimmed.starts_with("Downloading ")
+        || trimmed.starts_with("Downloaded ")
+        || trimmed.starts_with("Updating ")
+        || trimmed.starts_with("Blocking waiting for file lock")
+        || trimmed.starts_with("Locking ")
+        || trimmed.starts_with("Fresh ")
+        || trimmed.starts_with("Checking ")
+        || trimmed.starts_with("Documenting ")
+        || trimmed.starts_with("Scraping ")
+        || trimmed.starts_with("Packaging ")
+        || trimmed.starts_with("Archiving ")
+        || trimmed.starts_with("Verifying ")
+        || (trimmed.starts_with("make[")
+            && (trimmed.contains("Entering directory") || trimmed.contains("Leaving directory")))
+        || is_cmake_or_ninja_progress(trimmed)
+        || is_c_compiler_command_line(trimmed)
+        || is_frontend_build_chatter(trimmed);
+    prefix_match
+        && !lower.contains("error:")
+        && !lower.contains("error[")
+        && !contains_keyword_outside_zero_count(lower, "failed")
+        && !lower.contains("fatal")
+        && !lower.contains("panic")
+        && !lower.contains("warning:")
+}
+
+fn is_passing_test_shape(trimmed: &str, lower: &str) -> bool {
+    let pass_shape = (trimmed.starts_with("test ") && trimmed.ends_with("... ok"))
+        || trimmed.starts_with("PASS ")
+        || trimmed.starts_with("PASSED ")
+        || trimmed.ends_with(" PASSED")
+        || (trimmed.contains(" PASSED [") && trimmed.ends_with("%]"))
+        || trimmed.starts_with("--- PASS")
+        || (trimmed.starts_with("ok  ") && trimmed.contains('\t'))
+        || trimmed.starts_with("✓ ");
+    pass_shape
+        && !contains_keyword_outside_zero_count(lower, "failed")
+        && !lower.contains("panic")
+        && !lower.contains("error:")
+        && !lower.contains("traceback")
+        && !lower.contains("assertion")
+}
+
+pub(crate) fn classify_signal_line(trimmed: &str) -> SignalLevel {
+    if trimmed.is_empty() {
+        return SignalLevel::None;
+    }
     let lower = trimmed.to_ascii_lowercase();
-    // 保留 Rust 错误源码定位指针与诊断注释，防止折叠构建刷屏时误丢上下文
-    trimmed.starts_with("--> ")
-        || lower.starts_with("error[")
-        || lower.starts_with("note:")
-        || lower.starts_with("help:")
-        || lower.contains("failed")
-        || lower.contains("error")
+    if is_build_chatter_shape(trimmed, &lower) || is_passing_test_shape(trimmed, &lower) {
+        return SignalLevel::None;
+    }
+
+    let starts_hard = lower.starts_with("error")
+        || lower.starts_with("fatal")
+        || lower.starts_with("panic")
+        || lower.starts_with("fail");
+    let explicit_warning_prefix = !starts_hard
+        && !lower.contains("fatal error")
+        && !lower.contains(": error:")
+        && !lower.contains("error[")
+        && (lower.starts_with("warning:")
+            || lower.starts_with("warning[")
+            || lower.starts_with("warn:")
+            || lower.starts_with("warn ")
+            || lower.starts_with("[warn")
+            || lower.contains(": warning:")
+            || lower.contains(": warning ")
+            || lower.contains("] warn")
+            || trimmed.starts_with("警告")
+            || trimmed.starts_with("[警告"));
+    if explicit_warning_prefix {
+        return SignalLevel::Warning;
+    }
+
+    let has_exit_err = (lower.contains(" exit ")
+        || lower.contains("exit code")
+        || lower.contains("exit status"))
+        && !lower.contains("exit code 0")
+        && !lower.contains("exit code: 0")
+        && !lower.contains("exit status 0")
+        && !lower.contains("exit status: 0");
+
+    let is_hard = contains_keyword_outside_zero_count(&lower, "error")
+        || contains_keyword_outside_zero_count(&lower, "failed")
+        || contains_keyword_outside_zero_count(&lower, "failure")
         || lower.contains("panic")
-        || lower.contains("warning:")
         || lower.contains("traceback")
         || lower.contains("assertion")
+        || lower.contains("exception")
+        || lower.contains("fatal")
+        || lower.contains("caused by:")
+        || lower.contains("segfault")
+        || lower.contains("segmentation fault")
+        || lower.contains("core dumped")
+        || lower.contains("stack overflow")
+        || lower.contains("out of memory")
+        || lower.contains("unhandled")
+        || lower.contains("aborted")
+        || lower.contains("abort trap")
+        || lower.contains("undefined reference")
+        || lower.contains("unresolved external")
+        || lower.contains("cannot find")
+        || lower.contains("no such file")
+        || lower.contains("permission denied")
+        || lower.contains("command not found")
         || lower.starts_with("fail ")
-        || lower.contains(" exit ")
+        || lower.starts_with("fail:")
+        || lower.starts_with("err:")
+        || lower.starts_with("err ")
+        || lower.starts_with("[err]")
+        || trimmed.starts_with("E   ")
+        || has_exit_err
+        || contains_cjk_error_outside_zero(trimmed, "错误")
+        || trimmed.contains("异常")
+        || contains_cjk_error_outside_zero(trimmed, "失败")
+        || trimmed.contains("致命")
+        || trimmed.contains("报错")
+        || trimmed.contains("崩溃")
+        || contains_cjk_error_outside_zero(trimmed, "エラー")
+        || contains_cjk_error_outside_zero(trimmed, "失敗")
+        || trimmed.contains("例外")
+        || trimmed.contains("致命的");
+    if is_hard {
+        return SignalLevel::Error;
+    }
+
+    if lower.contains("warning:")
+        || lower.contains("[warn]")
+        || lower.contains("warn:")
+        || trimmed.contains("警告:")
+        || trimmed.contains("警告：")
+    {
+        return SignalLevel::Warning;
+    }
+
+    SignalLevel::None
+}
+
+pub(crate) fn is_hard_error_line(trimmed: &str) -> bool {
+    classify_signal_line(trimmed) == SignalLevel::Error
+}
+
+pub(crate) fn is_structured_error_line(trimmed: &str) -> bool {
+    if !is_hard_error_line(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("error:")
+        || lower.starts_with("error[")
+        || lower.starts_with("fatal:")
+        || lower.starts_with("fatal error")
+        || lower.starts_with("traceback (most recent call last)")
+        || lower.starts_with("thread '")
+        || lower.starts_with("failed ")
+        || lower.starts_with("failed:")
+        || lower.starts_with("panic:")
+        || lower.starts_with("panicked at")
+        || lower.starts_with("caused by:")
+        || lower.starts_with("[error]")
+        || lower.starts_with("[err]")
+        || lower.starts_with("[fatal]")
+        || lower.starts_with("err:")
+        || lower.starts_with("exception:")
+        || lower.starts_with("unhandled")
+        || trimmed.starts_with("E   ")
+        || trimmed.starts_with("错误:")
+        || trimmed.starts_with("错误：")
+        || trimmed.starts_with("异常:")
+        || trimmed.starts_with("异常：")
+        || trimmed.starts_with("致命")
+        || trimmed.starts_with("报错")
+        || trimmed.starts_with("エラー:")
+        || trimmed.starts_with("失敗:")
+        || trimmed.starts_with("例外:")
+        || lower.contains(" [error]")
+        || lower.contains(" [fatal]")
+        || lower.contains(" error ")
+        || lower.contains(": error:")
+        || lower.contains(": error ")
+        || lower.contains(": fatal error")
+        || lower.contains("]: error")
 }
 
 /// 判断单行是否为 CMake（`[ 42%] ...`）或 Ninja（`[12/80] ...`）编译进度行。
@@ -198,37 +444,13 @@ fn is_frontend_build_chatter(trimmed: &str) -> bool {
 }
 
 pub(crate) fn is_build_chatter(trimmed: &str) -> bool {
-    !is_critical_signal_line(trimmed)
-        && (trimmed.starts_with("Compiling ")
-            || trimmed.starts_with("Downloading ")
-            || trimmed.starts_with("Downloaded ")
-            || trimmed.starts_with("Updating ")
-            || trimmed.starts_with("Blocking waiting for file lock")
-            || trimmed.starts_with("Locking ")
-            || trimmed.starts_with("Fresh ")
-            || trimmed.starts_with("Checking ")
-            || trimmed.starts_with("Documenting ")
-            || trimmed.starts_with("Scraping ")
-            || trimmed.starts_with("Packaging ")
-            || trimmed.starts_with("Archiving ")
-            || trimmed.starts_with("Verifying ")
-            || (trimmed.starts_with("make[")
-                && (trimmed.contains("Entering directory") || trimmed.contains("Leaving directory")))
-            || is_cmake_or_ninja_progress(trimmed)
-            || is_c_compiler_command_line(trimmed)
-            || is_frontend_build_chatter(trimmed))
+    let lower = trimmed.to_ascii_lowercase();
+    is_build_chatter_shape(trimmed, &lower)
 }
 
 pub(crate) fn is_passing_test_line(trimmed: &str) -> bool {
-    !is_critical_signal_line(trimmed)
-        && ((trimmed.starts_with("test ") && trimmed.ends_with("... ok"))
-            || trimmed.starts_with("PASS ")
-            || trimmed.starts_with("PASSED ")
-            || trimmed.ends_with(" PASSED")
-            || (trimmed.contains(" PASSED [") && trimmed.ends_with("%]"))
-            || trimmed.starts_with("--- PASS")
-            || (trimmed.starts_with("ok  ") && trimmed.contains('\t'))
-            || trimmed.starts_with("✓ "))
+    let lower = trimmed.to_ascii_lowercase();
+    is_passing_test_shape(trimmed, &lower)
 }
 
 /// Deterministic CLI noise compressor: folds verbose build/test chatter and exact duplicates
@@ -503,6 +725,66 @@ pub fn format_capped_run_measured(out: &RunOutput, max_bytes: usize, compact: bo
     }
 }
 
+fn digest_local_output(
+    body: &str,
+    exit_failed: bool,
+    has_both_streams: bool,
+    budget: usize,
+    line_offset: usize,
+    hint: &JumpHint,
+) -> String {
+    if budget == 0 {
+        return String::new();
+    }
+    let kind_hint = if exit_failed { Some("log") } else { None };
+    let rendered = if has_both_streams && budget >= 240 {
+        if let Some(pos) = body.rfind("\n[stderr]\n") {
+            let marker = "\n[stderr]\n";
+            let stdout_part = &body[..pos + 1];
+            let stderr_part = &body[pos + marker.len()..];
+            let stderr_line_offset =
+                line_offset + stdout_part.bytes().filter(|&b| b == b'\n').count() + 1;
+            let stderr_budget = (budget / 2)
+                .min(stderr_part.len() + 24)
+                .max(120)
+                .min(budget.saturating_sub(80));
+            let stderr_rendered = if stderr_part.len() <= stderr_budget {
+                stderr_part.trim_end_matches('\n').to_string()
+            } else {
+                digest::smart_digest(
+                    stderr_part,
+                    stderr_budget,
+                    Some("log"),
+                    stderr_line_offset,
+                    &JumpHint::None,
+                )
+            };
+            let stdout_budget = budget.saturating_sub(stderr_rendered.len() + marker.len() + 2);
+            if stdout_budget >= 64 {
+                let stdout_rendered =
+                    digest::smart_digest(stdout_part, stdout_budget, kind_hint, line_offset, hint);
+                format!(
+                    "{}{}{}",
+                    stdout_rendered.trim_end_matches('\n'),
+                    marker,
+                    stderr_rendered
+                )
+            } else {
+                format!("[stderr]\n{stderr_rendered}")
+            }
+        } else {
+            digest::smart_digest(body, budget, kind_hint, line_offset, hint)
+        }
+    } else {
+        digest::smart_digest(body, budget, kind_hint, line_offset, hint)
+    };
+    if rendered.len() > budget {
+        truncate_head_tail_strict(&rendered, budget, "")
+    } else {
+        rendered
+    }
+}
+
 fn digest_for_run(out: &RunOutput, body: &str, body_budget: usize) -> String {
     if body_budget == 0 {
         return String::new();
@@ -542,7 +824,9 @@ fn digest_for_run(out: &RunOutput, body: &str, body_budget: usize) -> String {
             },
             Err(_) => JumpHint::None,
         };
-        digest::smart_digest(&cleaned, body_budget, None, 0, &hint)
+        let exit_failed = out.exit_code != 0 || out.timed_out;
+        let has_both_streams = !out.stdout.is_empty() && !out.stderr.is_empty();
+        digest_local_output(&cleaned, exit_failed, has_both_streams, body_budget, 0, &hint)
     };
     if rendered.len() > body_budget {
         truncate_head_tail_strict(&rendered, body_budget, "")
@@ -573,6 +857,8 @@ pub fn format_budgeted_batch_measured(
     let mut bodies = Vec::with_capacity(jobs.len());
     let mut footers = Vec::with_capacity(jobs.len());
     let mut src_refs: Vec<Option<&SourceRef>> = Vec::with_capacity(jobs.len());
+    let mut exit_failed_flags: Vec<bool> = Vec::with_capacity(jobs.len());
+    let mut has_both_streams_flags: Vec<bool> = Vec::with_capacity(jobs.len());
 
     let mut builtin_count = 0usize;
     let mut external_count = 0usize;
@@ -601,9 +887,12 @@ pub fn format_budgeted_batch_measured(
                 } else {
                     builtin_count += 1;
                 }
-                if run.exit_code != 0 || run.timed_out {
+                let failed = run.exit_code != 0 || run.timed_out;
+                if failed {
                     error_count += 1;
                 }
+                exit_failed_flags.push(failed);
+                has_both_streams_flags.push(!run.stdout.is_empty() && !run.stderr.is_empty());
                 bodies.push(prepare_run_body(run, compact));
                 footers.push(run.timing_footer());
                 src_refs.push(run.source_ref.as_ref());
@@ -613,6 +902,8 @@ pub fn format_budgeted_batch_measured(
                 if err.starts_with("skipped:") {
                     skipped_count += 1;
                 }
+                exit_failed_flags.push(true);
+                has_both_streams_flags.push(false);
                 bodies.push(format!("{err}\n"));
                 footers.push("[0ms · error]".to_string());
                 src_refs.push(None);
@@ -809,7 +1100,14 @@ pub fn format_budgeted_batch_measured(
                         },
                         None => JumpHint::None,
                     };
-                    let d = digest::smart_digest(&b, share, None, job_line_offsets[i], &hint);
+                    let d = digest_local_output(
+                        &b,
+                        exit_failed_flags[i],
+                        has_both_streams_flags[i],
+                        share,
+                        job_line_offsets[i],
+                        &hint,
+                    );
                     if d.len() > share {
                         truncate_head_tail_strict(&d, share, "")
                     } else {
@@ -1218,6 +1516,113 @@ mod tests {
         // Very tight budget where remaining share can hit 0: must never emit full untruncated bodies.
         let rendered = format_budgeted_batch(&batch, &jobs, 160, false);
         assert!(rendered.len() <= 160, "rendered len {}", rendered.len());
+        if let Some(start) = rendered.find("full batch saved to: ") {
+            let rest = &rendered[start + "full batch saved to: ".len()..];
+            let end = rest.find(']').unwrap_or(rest.len());
+            let _ = std::fs::remove_file(rest[..end].trim());
+        }
+    }
+
+    #[test]
+    fn stderr_error_survives_huge_stdout_and_passing_error_names_fold() {
+        // 1. Huge stdout + failing stderr capped at 2000B preserves stderr FatalError
+        let big_stdout = (0..600)
+            .map(|i| format!("stdout progress record number {i:04} padding payload text\n"))
+            .collect::<String>();
+        assert!(big_stdout.len() > 25_000);
+        let mut run = mk_run(&big_stdout);
+        run.stderr = "FatalError: disk full at writer.rs:99\n".to_string();
+        run.exit_code = 1;
+
+        let formatted = format_capped_run(&run, 2000, false);
+        assert!(formatted.len() <= 2000, "got {}B", formatted.len());
+        assert!(
+            formatted.contains("FatalError: disk full at writer.rs:99"),
+            "stderr error was dropped:\n{formatted}"
+        );
+        if let Some(start) = formatted.find("full output saved to: ") {
+            let rest = &formatted[start + "full output saved to: ".len()..];
+            if let Some(end) = rest.find(" — ") {
+                let _ = std::fs::remove_file(rest[..end].trim());
+            }
+        }
+
+        // 2. Compiling thiserror & passing tests with `_errors` in name fold cleanly
+        let mut lines = vec!["   Compiling thiserror v2.0.0".to_string()];
+        for i in 0..9 {
+            lines.push(format!("   Compiling crate_{i} v0.1.0"));
+        }
+        lines.push("test output::tests::keeps_errors ... ok".to_string());
+        for i in 0..9 {
+            lines.push(format!("test output::tests::ok_{i} ... ok"));
+        }
+        let folded = fold_compact(&lines.join("\n"));
+        assert!(folded.contains("folded 10 build/compile progress lines"), "{folded}");
+        assert!(folded.contains("folded 10 passing test lines"), "{folded}");
+
+        // 3. SignalLevel unit checks
+        assert_eq!(classify_signal_line("test result: ok. 10 passed; 0 failed"), SignalLevel::None);
+        assert_eq!(
+            classify_signal_line("test result: FAILED. 9 passed; 1 failed"),
+            SignalLevel::Error
+        );
+        assert_eq!(classify_signal_line("10 failed"), SignalLevel::Error);
+        assert_eq!(
+            classify_signal_line("warning: unused variable: error_count"),
+            SignalLevel::Warning
+        );
+        assert_eq!(classify_signal_line("Errors: 0"), SignalLevel::None);
+
+        // 4. Multi-job batch forcing Zoom 2 (<1200B) share preserves failing job's error[E0599]
+        let mut batch_jobs = Vec::new();
+        let mut batch_results = Vec::new();
+        for i in 0..7 {
+            batch_jobs.push(BatchJob {
+                id: Some(format!("j{i}")),
+                cmd: format!("echo big_{i}"),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            });
+            let big = (0..120)
+                .map(|k| format!("job {i} regular output line {k:03} filler content\n"))
+                .collect::<String>();
+            batch_results.push(Ok(mk_run(&big)));
+        }
+        let mut fail_log = String::new();
+        for i in 0..30 {
+            fail_log.push_str(&format!("warning: field `f{i}` is never read\n"));
+        }
+        fail_log.push_str("error[E0599]: no method named `bogus` found\n");
+        let mut fail_run = mk_run(&fail_log);
+        fail_run.exit_code = 1;
+        batch_jobs.push(BatchJob {
+            id: Some("fail".into()),
+            cmd: "cargo check".into(),
+            cwd: None,
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+        });
+        batch_results.push(Ok(fail_run));
+
+        let batch = BatchOutput {
+            results: batch_results,
+            total_elapsed_ms: 25,
+        };
+        let rendered = format_budgeted_batch(&batch, &batch_jobs, DEFAULT_BATCH_MAX_OUTPUT_BYTES, false);
+        assert!(
+            rendered.len() <= DEFAULT_BATCH_MAX_OUTPUT_BYTES,
+            "exceeded 8800B: {}B",
+            rendered.len()
+        );
+        assert!(rendered.contains("error[E0599]"), "batch dropped error[E0599]:\n{rendered}");
+        if let Some(start) = rendered.find("full batch saved to: ") {
+            let rest = &rendered[start + "full batch saved to: ".len()..];
+            let end = rest.find(']').unwrap_or(rest.len());
+            let _ = std::fs::remove_file(rest[..end].trim());
+        }
     }
 
     #[test]

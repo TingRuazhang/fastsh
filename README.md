@@ -82,8 +82,8 @@ Get-FileHash .\fastsh-windows-x86_64.exe -Algorithm SHA256
 
 Restart your agent (or reload MCP servers), then run `fastsh doctor` to benchmark your own PC in 1 second.
 
-- **Works with:** Antigravity, Claude Code, Claude Desktop, Cursor, Windsurf, Codex CLI, ZCode, and DSH (saves `.fastsh.bak` backups, leaves existing MCP servers untouched, and adds a Windows Start Menu shortcut so `fastsh` shows up in Windows Search).
-- **Enforced by default (`--with-rules`):** Writes `always_on` usage rules plus lightweight `PreToolUse` enforcement hooks/guards for Antigravity, Claude Code, ZCode, and DSH so agents do not silently fall back to PowerShell/Bash (`--no-hooks` installs rules only; add `# allow-shell` or set `FASTSH_DISABLE_HOOK=1` to bypass).
+- **Works with:** Antigravity, Claude Code, Claude Desktop, Cursor, Windsurf, Codex CLI, ZCode, DSH, and Pi (saves `.fastsh.bak` backups, leaves existing MCP servers untouched, and adds a Windows Start Menu shortcut so `fastsh` shows up in Windows Search).
+- **Enforced by default (`--with-rules`):** Writes `always_on` usage rules plus lightweight `PreToolUse` enforcement hooks/guards for Antigravity, Claude Code, ZCode, DSH, and Pi so agents do not silently fall back to PowerShell/Bash (`--no-hooks` installs rules only; add `# allow-shell` or set `FASTSH_DISABLE_HOOK=1` to bypass).
 - **Reversible & zero-trust:** `fastsh uninstall` cleanly removes MCP entries, rules, `fastsh` hooks, and the Start Menu shortcut. Prebuilt binaries compile on GitHub Actions (not yet Authenticode-signed, so SmartScreen may prompt once) — verify `SHA256SUMS.txt` or build locally in 3 lines:
 
 ```powershell

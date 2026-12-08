@@ -2562,6 +2562,27 @@ fn search_exit_code(found: bool, quiet: bool, had_error: bool) -> i32 {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaseMode {
+    Sensitive,
+    Insensitive,
+    Smart,
+}
+
+impl CaseMode {
+    fn apply(self, builder: &mut RegexMatcherBuilder) {
+        match self {
+            Self::Sensitive => {}
+            Self::Insensitive => {
+                builder.case_insensitive(true);
+            }
+            Self::Smart => {
+                builder.case_smart(true);
+            }
+        }
+    }
+}
+
 fn run_search_sync(
     is_rg: bool,
     args: &[String],
@@ -2573,8 +2594,7 @@ fn run_search_sync(
 ) -> Result<(i32, String, String), (i32, String)> {
     let stats = &ctx.stats;
     let cmd_name = if is_rg { "rg" } else { "grep" };
-    let mut ignore_case = false;
-    let mut smart_case = false;
+    let mut case_mode = CaseMode::Sensitive;
     let mut fixed_strings = false;
     let mut word_regexp = false;
     let mut invert_match = false;
@@ -2610,8 +2630,9 @@ fn run_search_sync(
         }
         if !after_dashdash && arg.starts_with("--") {
             match arg.as_str() {
-                "--ignore-case" => ignore_case = true,
-                "--smart-case" => smart_case = true,
+                "--ignore-case" => case_mode = CaseMode::Insensitive,
+                "--smart-case" => case_mode = CaseMode::Smart,
+                "--case-sensitive" => case_mode = CaseMode::Sensitive,
                 "--fixed-strings" => fixed_strings = true,
                 "--word-regexp" => word_regexp = true,
                 "--invert-match" => invert_match = true,
@@ -2635,7 +2656,7 @@ fn run_search_sync(
                 }
                 "--text" => text_mode = true,
                 "--recursive" | "--extended-regexp" | "--no-heading" | "--heading" | "--column"
-                | "--stats" | "--color" | "--case-sensitive" => {}
+                | "--stats" | "--color" => {}
                 s if s.starts_with("--color=") || s.starts_with("--sort=") => {}
                 "--glob" => {
                     i += 1;
@@ -2710,8 +2731,8 @@ fn run_search_sync(
             let mut j = 0;
             while j < chars.len() {
                 match chars[j] {
-                    'i' => ignore_case = true,
-                    'S' => smart_case = true,
+                    'i' => case_mode = CaseMode::Insensitive,
+                    'S' => case_mode = CaseMode::Smart,
                     'F' => fixed_strings = true,
                     'w' => word_regexp = true,
                     'v' => invert_match = true,
@@ -2723,10 +2744,7 @@ fn run_search_sync(
                     'o' => only_matching = true,
                     'H' => force_heading = Some(true),
                     'h' | 'I' => force_heading = Some(false),
-                    's' => {
-                        ignore_case = false;
-                        smart_case = false;
-                    }
+                    's' => case_mode = CaseMode::Sensitive,
                     '.' => hidden = true,
                     'u' => no_ignore = true,
                     'a' => text_mode = true,
@@ -2843,8 +2861,7 @@ fn run_search_sync(
             &roots,
             &patterns,
             fixed_strings,
-            ignore_case,
-            smart_case,
+            case_mode,
             word_regexp,
             hidden,
             no_ignore,
@@ -2864,11 +2881,7 @@ fn run_search_sync(
     builder.crlf(true);
     // Enable `(?m)` so `^` and `$` match every line boundary rather than whole-buffer ends.
     builder.multi_line(true);
-    if ignore_case {
-        builder.case_insensitive(true);
-    } else if smart_case {
-        builder.case_smart(true);
-    }
+    case_mode.apply(&mut builder);
     if word_regexp {
         builder.word(true);
     }
@@ -3531,8 +3544,7 @@ fn run_rg_counts(
     roots: &[PathBuf],
     patterns: &[String],
     fixed_strings: bool,
-    ignore_case: bool,
-    smart_case: bool,
+    case_mode: CaseMode,
     word_regexp: bool,
     hidden: bool,
     no_ignore: bool,
@@ -3548,18 +3560,18 @@ fn run_rg_counts(
     let mut counts = vec![0usize; patterns.len()];
     let all_lower = !patterns.iter().any(|p| p.chars().any(|c| c.is_uppercase()));
     let all_has_upper = patterns.iter().all(|p| p.chars().any(|c| c.is_uppercase()));
-    let ac_ci = if ignore_case {
-        Some(true)
-    } else if smart_case {
-        if all_lower {
-            Some(true)
-        } else if all_has_upper {
-            Some(false)
-        } else {
-            None
+    let ac_ci = match case_mode {
+        CaseMode::Insensitive => Some(true),
+        CaseMode::Smart => {
+            if all_lower {
+                Some(true)
+            } else if all_has_upper {
+                Some(false)
+            } else {
+                None
+            }
         }
-    } else {
-        Some(false)
+        CaseMode::Sensitive => Some(false),
     };
     let use_ac = fixed_strings && !word_regexp && ac_ci.is_some();
     let ac = if use_ac {
@@ -3579,11 +3591,7 @@ fn run_rg_counts(
             .map(|p| {
                 let mut b = RegexMatcherBuilder::new();
                 b.fixed_strings(fixed_strings);
-                if ignore_case {
-                    b.case_insensitive(true);
-                } else if smart_case {
-                    b.case_smart(true);
-                }
+                case_mode.apply(&mut b);
                 if word_regexp {
                     b.word(true);
                 }
@@ -4148,8 +4156,7 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
     let stats = &ctx.stats;
     let mut hidden = false;
     let mut no_ignore = false;
-    let mut ignore_case = false;
-    let mut case_sensitive = false;
+    let mut case_mode = CaseMode::Smart;
     let mut fixed_strings = false;
     let mut glob_mode = false;
     let mut full_path = false;
@@ -4174,8 +4181,8 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
             match arg.as_str() {
                 "--hidden" => hidden = true,
                 "--no-ignore" => no_ignore = true,
-                "--ignore-case" => ignore_case = true,
-                "--case-sensitive" => case_sensitive = true,
+                "--ignore-case" => case_mode = CaseMode::Insensitive,
+                "--case-sensitive" => case_mode = CaseMode::Sensitive,
                 "--fixed-strings" => fixed_strings = true,
                 "--glob" => glob_mode = true,
                 "--full-path" => full_path = true,
@@ -4221,8 +4228,8 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
                 match chars[j] {
                     'H' => hidden = true,
                     'I' => no_ignore = true,
-                    'i' => ignore_case = true,
-                    's' => case_sensitive = true,
+                    'i' => case_mode = CaseMode::Insensitive,
+                    's' => case_mode = CaseMode::Sensitive,
                     'F' => fixed_strings = true,
                     'g' => glob_mode = true,
                     'p' => full_path = true,
@@ -4337,11 +4344,7 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
         if let Some(p) = &pattern_opt {
             let mut b = RegexMatcherBuilder::new();
             b.fixed_strings(fixed_strings);
-            if ignore_case {
-                b.case_insensitive(true);
-            } else if !case_sensitive {
-                b.case_smart(true);
-            }
+            case_mode.apply(&mut b);
             Some(b.build(p).map_err(|e| format!("invalid pattern '{p}': {e}"))?)
         } else {
             None
@@ -8257,6 +8260,63 @@ mod tests {
         assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
         let lines: Vec<&str> = res.stdout.lines().collect();
         assert_eq!(lines, vec!["status=500 ip=1.1.1.1", "status=500 ip=2.2.2.2"]);
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rg_and_fd_case_mode_flags_last_flag_wins() {
+        for flag in ["--case-sensitive", "-s"] {
+            let cmd = format!("echo Needle | rg -i {flag} '^needle$'");
+            let result = run_command(&cmd, None, None).await.unwrap();
+            assert_eq!(result.exit_code, 1, "{cmd}: {}", result.stderr);
+            assert!(result.stdout.is_empty(), "{cmd}: {}", result.stdout);
+
+            let cmd = format!("echo Needle | rg {flag} -i '^needle$'");
+            let result = run_command(&cmd, None, None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout.trim_end(), "Needle", "{cmd}");
+        }
+
+        for flag in ["-S", "--smart-case"] {
+            let cmd = format!("echo needle | rg -i {flag} '^Needle$'");
+            let res = run_command(&cmd, None, None).await.unwrap();
+            assert_eq!(res.exit_code, 1, "{cmd}: {}", res.stderr);
+            assert!(res.stdout.is_empty(), "{cmd}: {}", res.stdout);
+
+            let cmd = format!("echo needle | rg {flag} -i '^Needle$'");
+            let res = run_command(&cmd, None, None).await.unwrap();
+            assert_eq!(res.exit_code, 0, "{cmd}: {}", res.stderr);
+            assert_eq!(res.stdout.trim_end(), "needle", "{cmd}");
+        }
+
+        let r_counts = run_command("echo needle | rg --counts -i -S -F -e 'Needle'", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_counts.exit_code, 1, "stderr: {}", r_counts.stderr);
+        assert_eq!(r_counts.stdout, "Needle\t0\n");
+
+        let base = std::env::temp_dir().join(format!("fastsh_fd_case_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub")).unwrap();
+        fs::write(base.join("needle.txt"), "").unwrap();
+        fs::write(base.join("sub").join("Needle.txt"), "").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        for flag in ["-s", "--case-sensitive"] {
+            let cmd = format!("fd -i {flag} 'Needle'");
+            let res = run_command(&cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(res.exit_code, 0, "{cmd}: {}", res.stderr);
+            let lines: Vec<&str> = res.stdout.lines().collect();
+            assert_eq!(lines.len(), 1, "{cmd}: {}", res.stdout);
+            assert!(lines[0].ends_with("Needle.txt"), "{cmd}: {}", res.stdout);
+
+            let cmd = format!("fd {flag} -i 'Needle'");
+            let res = run_command(&cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(res.exit_code, 0, "{cmd}: {}", res.stderr);
+            assert!(res.stdout.contains("Needle.txt") && res.stdout.contains("needle.txt"), "{cmd}: {}", res.stdout);
+        }
 
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);

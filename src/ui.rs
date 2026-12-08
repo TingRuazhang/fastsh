@@ -1,8 +1,11 @@
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -20,6 +23,15 @@ const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 32;
+const MAX_LOCALE_FILES: usize = 32;
+const MAX_LOCALE_SCAN_ENTRIES: usize = 128;
+const MAX_LOCALE_DIR_ENTRIES: usize = 512;
+const MAX_LOCALE_FILE_BYTES: u64 = 128 * 1024;
+const MAX_LOCALE_NAME_CHARS: usize = 40;
+const MAX_LOCALE_TAG_CHARS: usize = 32;
+const MAX_LOCALE_STRING_CHARS: usize = 1024;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -69,11 +81,199 @@ fn generate_csrf_token() -> String {
 struct UiServerState {
     bound_port: u16,
     csrf_token: String,
-    html: String,
+    locales_dir: PathBuf,
     ledger_path: PathBuf,
     stop: Arc<AtomicBool>,
     last_activity_ms: Arc<AtomicU64>,
     goodbye_ms: Arc<AtomicU64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct CustomLocalePack {
+    code: String,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    locale: Option<String>,
+    strings: HashMap<String, String>,
+}
+
+fn default_locales_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("FASTSH_LOCALES_DIR") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return PathBuf::from(local).join("fastsh").join("locales");
+        }
+    }
+    std::env::temp_dir().join("fastsh").join("locales")
+}
+
+fn is_valid_lang_code(stem: &str) -> bool {
+    let bytes = stem.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 16 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+    {
+        return false;
+    }
+    let low = stem.to_ascii_lowercase();
+    !matches!(
+        low.as_str(),
+        "__proto__" | "constructor" | "prototype" | "tostring" | "valueof" | "hasownproperty"
+    )
+}
+
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn load_custom_locales_from_dir(dir: &Path) -> Vec<CustomLocalePack> {
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return Vec::new();
+    };
+    if !dir_meta.file_type().is_dir() || is_reparse_point(&dir_meta) {
+        return Vec::new();
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in read_dir.take(MAX_LOCALE_DIR_ENTRIES).flatten() {
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !ext.eq_ignore_ascii_case("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_valid_lang_code(stem) {
+            continue;
+        }
+        entries.push((stem.to_ascii_lowercase(), path));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut seen_codes = HashSet::new();
+    let mut packs = Vec::new();
+
+    for (code, path) in entries.into_iter().take(MAX_LOCALE_SCAN_ENTRIES) {
+        if packs.len() >= MAX_LOCALE_FILES {
+            break;
+        }
+        if !seen_codes.insert(code.clone()) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || is_reparse_point(&meta) {
+            continue;
+        }
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        let mut raw = Vec::new();
+        if file
+            .take(MAX_LOCALE_FILE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .is_err()
+        {
+            continue;
+        }
+        if raw.len() as u64 > MAX_LOCALE_FILE_BYTES {
+            continue;
+        }
+        let json_bytes = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(json_bytes) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let Some(strings_obj) = obj.get("strings").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let mut strings = HashMap::new();
+        for (k, v) in strings_obj {
+            if matches!(k.as_str(), "__proto__" | "constructor" | "prototype") {
+                continue;
+            }
+            if let Some(s) = v.as_str() {
+                if s.chars().count() <= MAX_LOCALE_STRING_CHARS {
+                    strings.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        if strings.is_empty() {
+            continue;
+        }
+        let name = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(MAX_LOCALE_NAME_CHARS).collect::<String>())
+            .unwrap_or_else(|| code.to_ascii_uppercase());
+        let locale = obj
+            .get("locale")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(MAX_LOCALE_TAG_CHARS).collect::<String>());
+        packs.push(CustomLocalePack {
+            code,
+            name,
+            locale,
+            strings,
+        });
+    }
+
+    packs
+}
+
+fn escape_json_for_inline_script(raw_json: &str) -> String {
+    let mut out = String::with_capacity(raw_json.len());
+    for ch in raw_json.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn render_ui_html(token: &str, locales_dir: &Path) -> String {
+    let packs = load_custom_locales_from_dir(locales_dir);
+    let raw_json = serde_json::to_string(&packs).unwrap_or_else(|_| "[]".to_string());
+    let safe_json = escape_json_for_inline_script(&raw_json);
+    UI_HTML_TEMPLATE
+        .replace("__FASTSH_CSRF_TOKEN__", token)
+        .replace("__FASTSH_CUSTOM_LOCALES__", &safe_json)
 }
 
 pub fn start_ui_server_background(
@@ -83,7 +283,7 @@ pub fn start_ui_server_background(
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let addr = listener.local_addr()?;
     let token = generate_csrf_token();
-    let html = UI_HTML_TEMPLATE.replace("__FASTSH_CSRF_TOKEN__", &token);
+    let locales_dir = default_locales_dir();
     let ledger_path = metrics_override.unwrap_or_else(metrics::metrics_path);
     let stop = Arc::new(AtomicBool::new(false));
     let last_activity_ms = Arc::new(AtomicU64::new(0));
@@ -92,7 +292,7 @@ pub fn start_ui_server_background(
     let state = Arc::new(UiServerState {
         bound_port: addr.port(),
         csrf_token: token.clone(),
-        html,
+        locales_dir,
         ledger_path,
         stop: stop.clone(),
         last_activity_ms: last_activity_ms.clone(),
@@ -472,12 +672,13 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
                 .last_activity_ms
                 .store(metrics::now_unix_ms(), Ordering::Relaxed);
             state.goodbye_ms.store(0, Ordering::Relaxed);
+            let html = render_ui_html(&state.csrf_token, &state.locales_dir);
             write_response(
                 stream,
                 200,
                 "OK",
                 "text/html; charset=utf-8",
-                state.html.as_bytes(),
+                html.as_bytes(),
             );
         }
         ("GET", "/favicon.svg") => {
@@ -933,5 +1134,69 @@ mod tests {
             t0.elapsed()
         );
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn ui_html_exposes_language_selector_and_english_fallback_i18n() {
+        assert!(UI_HTML_TEMPLATE.contains("id=\"langSel\""));
+        assert!(UI_HTML_TEMPLATE.contains("const I18N = Object.assign(Object.create(null), {"));
+        assert!(UI_HTML_TEMPLATE.contains("function tr(key, vars)"));
+        assert!(UI_HTML_TEMPLATE.contains("I18N.en"));
+        assert!(UI_HTML_TEMPLATE.contains("fastsh_lang"));
+        assert!(UI_HTML_TEMPLATE.contains("__FASTSH_CUSTOM_LOCALES__"));
+    }
+
+    #[test]
+    fn custom_locales_loader_enforces_limits_schema_and_script_escaping() {
+        let dir = std::env::temp_dir().join(format!("fastsh-locales-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Valid custom locale + prototype/non-string/script-breakout edge cases
+        fs::write(
+            dir.join("ko.json"),
+            r#"{"name":"한국어","locale":"ko-KR","strings":{"hdr.share":"공유","__proto__":"bad","bad_num":123,"hero.timeSaved":"</script><img src=x>"}}"#,
+        )
+        .unwrap();
+        // Regional code preserved as lowercase stem
+        fs::write(
+            dir.join("zh-TW.json"),
+            r#"{"name":"繁體中文","locale":"zh-TW","strings":{"hdr.share":"分享"}}"#,
+        )
+        .unwrap();
+        // UTF-8 BOM-prefixed JSON (common from Notepad / PowerShell 5.1) loads cleanly
+        fs::write(
+            dir.join("de.json"),
+            "\u{FEFF}{\"name\":\"Deutsch\",\"locale\":\"de-DE\",\"strings\":{\"hdr.share\":\"Teilen\"}}",
+        )
+        .unwrap();
+        // Reserved JS keys and invalid filename stems, malformed JSON, flat JSON, and oversized file are skipped
+        fs::write(dir.join("constructor.json"), r#"{"name":"Bad","strings":{"hdr.share":"x"}}"#).unwrap();
+        fs::write(dir.join("prototype.json"), r#"{"name":"Bad","strings":{"hdr.share":"x"}}"#).unwrap();
+        fs::write(dir.join("a.json"), r#"{"name":"Short","strings":{"hdr.share":"x"}}"#).unwrap();
+        fs::write(dir.join("bad name.json"), r#"{"name":"Bad","strings":{"hdr.share":"x"}}"#).unwrap();
+        fs::write(dir.join("broken.json"), "{not valid json").unwrap();
+        fs::write(dir.join("flat.json"), r#"{"hdr.share":"flat"}"#).unwrap();
+        let huge = format!(r#"{{"name":"Huge","strings":{{"hdr.share":"{}"}}}}"#, "a".repeat(140 * 1024));
+        fs::write(dir.join("huge.json"), huge).unwrap();
+
+        let packs = load_custom_locales_from_dir(&dir);
+        assert_eq!(packs.len(), 3);
+        assert_eq!(packs[0].code, "de");
+        assert_eq!(packs[0].strings.get("hdr.share").map(String::as_str), Some("Teilen"));
+        assert_eq!(packs[1].code, "ko");
+        assert_eq!(packs[1].name, "한국어");
+        assert_eq!(packs[1].locale.as_deref(), Some("ko-KR"));
+        assert!(!packs[1].strings.contains_key("__proto__"));
+        assert!(!packs[1].strings.contains_key("bad_num"));
+        assert_eq!(packs[2].code, "zh-tw");
+
+        let rendered = render_ui_html("tok123", &dir);
+        assert!(!rendered.contains("__FASTSH_CUSTOM_LOCALES__"));
+        assert!(!rendered.contains("</script><img"));
+        assert!(rendered.contains("\\u003c/script\\u003e"));
+        assert!(!rendered.contains(&dir.to_string_lossy().into_owned()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

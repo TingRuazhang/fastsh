@@ -355,6 +355,12 @@ fn resolve_mcp_client_with_env(
     if has_prefix("MUSE_") {
         return "muse".to_string();
     }
+    if vars.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("PI_CODING_AGENT") && !v.trim().is_empty() && v.trim() != "0"
+    }) || has_prefix("PI_SESSION_")
+    {
+        return "pi".to_string();
+    }
     "other".to_string()
 }
 
@@ -411,6 +417,13 @@ pub fn normalize_client(raw: &str) -> String {
     {
         return "muse".to_string();
     }
+    if low == "pi"
+        || low.starts_with("pi-")
+        || low.starts_with("pi_")
+        || low.contains("pi coding agent")
+    {
+        return "pi".to_string();
+    }
     "other".to_string()
 }
 
@@ -428,6 +441,7 @@ fn client_display_name(id: &str) -> String {
         "hermes" => "Hermes".to_string(),
         "opencode" => "OpenCode".to_string(),
         "muse" => "Muse".to_string(),
+        "pi" => "Pi".to_string(),
         "cli" => "CLI".to_string(),
         _ => "Other".to_string(),
     }
@@ -1817,6 +1831,22 @@ mod tests {
 
         let muse_env = vec![("MUSE_HOME".to_string(), "C:\\Users\\demo\\.muse".to_string())];
         assert_eq!(resolve_mcp_client_with_env("", muse_env), "muse");
+
+        assert_eq!(normalize_client("pi"), "pi");
+        assert_eq!(normalize_client("pi-coding-agent"), "pi");
+        assert_eq!(normalize_client("Pi"), "pi");
+        assert_eq!(normalize_client("pilot"), "other");
+        assert_eq!(client_display_name("pi"), "Pi");
+
+        let pi_env = vec![("PI_CODING_AGENT".to_string(), "true".to_string())];
+        assert_eq!(resolve_mcp_client_with_env("", pi_env), "pi");
+        let pi_session_env = vec![("PI_SESSION_ID".to_string(), "abc".to_string())];
+        assert_eq!(resolve_mcp_client_with_env("generic-host", pi_session_env), "pi");
+        let pi_dir_only = vec![(
+            "PI_CODING_AGENT_DIR".to_string(),
+            "C:\\Users\\demo\\.pi\\agent".to_string(),
+        )];
+        assert_eq!(resolve_mcp_client_with_env("", pi_dir_only), "other");
     }
 
     #[test]
