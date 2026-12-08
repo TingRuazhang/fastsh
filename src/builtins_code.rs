@@ -1306,17 +1306,209 @@ fn is_toml_section_line(trimmed: &str) -> bool {
     false
 }
 
+/// 判断扩展名是否属于 C/C++ 源文件或头文件。
+fn is_c_like_ext(ext: &str) -> bool {
+    matches!(ext, "c" | "cpp" | "cc" | "cxx" | "h" | "hpp" | "hh")
+}
+
+/// 判断单行是否为值得提取的 C/C++ `#define` 常量或函数宏定义。
+///
+/// 跳过无展开体的头文件保护宏（例如 `#define MODBUS_H`），避免头文件大纲被护栏宏刷屏。
+fn is_c_define_outline(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("#define") else {
+        return false;
+    };
+    if !matches!(rest.as_bytes().first(), Some(b' ' | b'\t')) {
+        return false;
+    }
+    let body = rest.trim_start();
+    if body.is_empty() {
+        return false;
+    }
+    // 函数式宏（如 `#define CLAMP(x, lo, hi) ...`）直接保留
+    let name_end = body
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(body.len());
+    if name_end == 0 {
+        return false;
+    }
+    let after_name = &body[name_end..];
+    if after_name.starts_with('(') {
+        return true;
+    }
+    // 对象式宏必须带非空展开值（排除裸 `#define HEADER_GUARD_H`）
+    let value = after_name.split("//").next().unwrap_or("").trim();
+    !value.is_empty()
+}
+
+/// 判断 C/C++ 顶格行是否为类型、结构体、联合体、宏或函数声明/定义首行。
+fn is_c_outline_line(indent: usize, trimmed: &str) -> bool {
+    if indent != 0 {
+        return false;
+    }
+    if trimmed.starts_with('#') {
+        return is_c_define_outline(trimmed);
+    }
+    if trimmed.starts_with("class ")
+        || trimmed.starts_with("struct ")
+        || trimmed.starts_with("enum ")
+        || trimmed.starts_with("union ")
+        || trimmed.starts_with("namespace ")
+        || trimmed.starts_with("typedef struct")
+        || trimmed.starts_with("typedef enum")
+        || trimmed.starts_with("typedef union")
+    {
+        return true;
+    }
+    // 排除控制流语句及赋值语句，保留单行/多行函数定义与头文件原型首行
+    let code = trimmed.split("//").next().unwrap_or(trimmed).trim_end();
+    if !code.contains('(') || code.contains('=') {
+        return false;
+    }
+    let first_tok = code
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or("");
+    if matches!(
+        first_tok,
+        "if" | "for" | "while" | "switch" | "return" | "sizeof" | "else" | "case"
+    ) {
+        return false;
+    }
+    code.ends_with('{') || code.ends_with(')') || code.ends_with(',') || code.ends_with('(') || code.ends_with(';')
+}
+
+/// 剥离 C# 声明行前导的访问修饰符与方法修饰符，便于统一识别类型与方法签名。
+fn strip_csharp_modifiers(mut s: &str) -> (&str, bool) {
+    let mut had_mod = false;
+    loop {
+        let mut matched = false;
+        for kw in [
+            "public ",
+            "private ",
+            "protected ",
+            "internal ",
+            "static ",
+            "virtual ",
+            "override ",
+            "abstract ",
+            "sealed ",
+            "readonly ",
+            "async ",
+            "partial ",
+            "extern ",
+            "unsafe ",
+            "new ",
+        ] {
+            if let Some(rest) = s.strip_prefix(kw) {
+                s = rest.trim_start();
+                had_mod = true;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+    (s, had_mod)
+}
+
+/// 判断单行是否为 C# 命名空间、类型定义或成员方法签名。
+fn is_csharp_outline_line(indent: usize, trimmed: &str) -> bool {
+    if indent > 8 || trimmed.starts_with('[') {
+        return false;
+    }
+    let (after_mod, had_mod) = strip_csharp_modifiers(trimmed);
+    if after_mod.starts_with("namespace ")
+        || after_mod.starts_with("class ")
+        || after_mod.starts_with("struct ")
+        || after_mod.starts_with("interface ")
+        || after_mod.starts_with("enum ")
+        || after_mod.starts_with("record ")
+        || after_mod.starts_with("delegate ")
+    {
+        return true;
+    }
+    // 方法签名：需包含 `(`、排除赋值与控制流；以 `;` 结尾的原型需带修饰符或不含 `.` 调用链
+    let code = after_mod.split("//").next().unwrap_or(after_mod).trim_end();
+    if !code.contains('(') || code.contains('=') {
+        return false;
+    }
+    let first_tok = code
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or("");
+    if matches!(
+        first_tok,
+        "if" | "for" | "foreach" | "while" | "switch" | "catch" | "using" | "lock" | "return" | "new" | "throw" | "await"
+    ) {
+        return false;
+    }
+    if code.ends_with(';') {
+        // 避免误把方法体内的 `Console.WriteLine("x");` 识别为方法声明
+        let before_paren = code.split('(').next().unwrap_or("").trim();
+        let has_ret_and_name = before_paren.split_whitespace().count() >= 2;
+        return has_ret_and_name && !before_paren.contains('.') && (had_mod || indent <= 8);
+    }
+    had_mod && (code.ends_with('{') || code.ends_with(')') || code.ends_with(',') || code.ends_with('('))
+}
+
+/// 判断单行是否为 PowerShell 函数、过滤器、类或枚举定义（大小写不敏感）。
+fn is_powershell_outline_line(indent: usize, trimmed: &str) -> bool {
+    if indent > 4 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("function ")
+        || lower.starts_with("filter ")
+        || lower.starts_with("class ")
+        || lower.starts_with("enum ")
+        || lower.starts_with("workflow ")
+}
+
+/// 判断单行是否为 YAML 顶层映射键（`indent == 0` 且形如 `key:`）。
+fn is_yaml_top_level_key(indent: usize, trimmed: &str) -> bool {
+    if indent != 0
+        || trimmed.starts_with('#')
+        || trimmed.starts_with('-')
+        || trimmed == "---"
+        || trimmed == "..."
+    {
+        return false;
+    }
+    let Some(colon_idx) = trimmed.find(':') else {
+        return false;
+    };
+    let key = trimmed[..colon_idx].trim();
+    let after = &trimmed[colon_idx + 1..];
+    !key.is_empty()
+        && !key.contains('#')
+        && !key.contains('{')
+        && !key.contains('[')
+        && (after.is_empty() || matches!(after.as_bytes().first(), Some(b' ' | b'\t')))
+}
+
 pub(crate) fn is_outline_line(ext: &str, line: &str) -> bool {
     if is_markdown_ext(ext) {
         return is_markdown_heading(line);
     }
     let trimmed = line.trim_start();
-    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
+    if trimmed.is_empty() {
         return false;
     }
     let indent = line.len() - trimmed.len();
+    if is_c_like_ext(ext) {
+        return is_c_outline_line(indent, trimmed);
+    }
+    if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
+        return false;
+    }
     match ext {
         "toml" => indent == 0 && is_toml_section_line(trimmed),
+        "yaml" | "yml" => is_yaml_top_level_key(indent, trimmed),
+        "cs" => is_csharp_outline_line(indent, trimmed),
+        "ps1" | "psm1" | "psd1" => is_powershell_outline_line(indent, trimmed),
         "rs" => {
             if indent > 4 {
                 return false;
@@ -1370,14 +1562,6 @@ pub(crate) fn is_outline_line(ext: &str, line: &str) -> bool {
         }
         "go" => {
             indent == 0 && (trimmed.starts_with("func ") || trimmed.starts_with("type "))
-        }
-        "c" | "cpp" | "cc" | "h" | "hpp" => {
-            indent == 0
-                && (trimmed.starts_with("class ")
-                    || trimmed.starts_with("struct ")
-                    || trimmed.starts_with("enum ")
-                    || trimmed.starts_with("namespace ")
-                    || (!trimmed.starts_with('#') && trimmed.contains('(') && (trimmed.ends_with('{') || trimmed.ends_with(')'))))
         }
         _ => {
             indent == 0
@@ -1840,5 +2024,37 @@ mod tests {
         assert!(tout.contains("Cargo.toml:8: [[bin]]"), "tout: {tout}");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn outline_supports_csharp_powershell_yaml_and_embedded_c() {
+        // C#：命名空间、类、接口方法原型、带修饰符方法应命中，方法体内普通调用应排除
+        assert!(is_outline_line("cs", "namespace Bwcm.Monitor"));
+        assert!(is_outline_line("cs", "    public sealed class SensorClient : IDisposable"));
+        assert!(is_outline_line("cs", "        public async Task<bool> ReadFrameAsync(CancellationToken ct)"));
+        assert!(is_outline_line("cs", "        void Disconnect();"));
+        assert!(!is_outline_line("cs", "        Console.WriteLine(\"hello\");"));
+        assert!(!is_outline_line("cs", "        if (ready) {"));
+
+        // PowerShell：大小写不敏感提取函数与类
+        assert!(is_outline_line("ps1", "Function Start-BwcmServer {"));
+        assert!(is_outline_line("psm1", "  class SensorFrame {"));
+        assert!(!is_outline_line("ps1", "# function ignored_comment"));
+
+        // YAML：仅提取顶层键，排除注释、列表项和缩进子键
+        assert!(is_outline_line("yml", "services:"));
+        assert!(is_outline_line("yaml", "version: '3.9'"));
+        assert!(!is_outline_line("yml", "  nested_key: value"));
+        assert!(!is_outline_line("yml", "- list_item: 1"));
+
+        // 嵌入式 C/H：结构体 typedef、多行函数签名首行、带值/函数式 #define 命中，裸护栏宏忽略
+        assert!(is_outline_line("h", "#define BWCM_FRAME_HEAD 0xAA55"));
+        assert!(is_outline_line("h", "#define CLAMP(x, lo, hi) ((x) < (lo) ? (lo) : (x))"));
+        assert!(!is_outline_line("h", "#define __MODBUS_H__"));
+        assert!(!is_outline_line("h", "#include <stdint.h>"));
+        assert!(is_outline_line("h", "typedef struct {"));
+        assert!(is_outline_line("c", "static uint16_t bwcm_calc_crc16("));
+        assert!(is_outline_line("c", "void TIM4_IRQHandler(void) {"));
+        assert!(!is_outline_line("c", "if (crc == expected) {"));
     }
 }

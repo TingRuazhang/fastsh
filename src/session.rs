@@ -843,11 +843,12 @@ pub async fn run_doctor() -> String {
     report.push_str(&format!("  external (cmd /c exit, median 5):  {ext_med:.2} ms\n"));
     report.push_str(&format!("  powershell 5.1 (-NoProfile):       {ps_note}\n"));
     report.push_str(&format!(
-        "  workspace cache:                   enabled={} (trees={}, entries={}, lru={}KB, hits={}, misses={})\n",
+        "  workspace cache:                   enabled={} (trees={}, entries={}, lru={}KB/{}MB, hits={}, misses={})\n",
         workspace_cache::global().is_enabled(),
         tc,
         ec,
         lb / 1024,
+        workspace_cache::global().capacity_bytes() / (1024 * 1024),
         hits,
         misses
     ));

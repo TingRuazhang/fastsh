@@ -25,10 +25,35 @@ use windows_sys::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
 };
 
-const MAX_CACHE_CONTENT_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_CACHE_CONTENT_MB: usize = 64;
+const MIN_CACHE_CONTENT_MB: usize = 4;
+const MAX_CACHE_CONTENT_MB: usize = 2048;
 pub(crate) const MAX_SINGLE_CACHED_FILE_BYTES: usize = 512 * 1024;
-const MAX_CACHED_TREE_ENTRIES: usize = 50_000;
+const DEFAULT_CACHED_TREE_ENTRIES: usize = 50_000;
+const MIN_CACHED_TREE_ENTRIES: usize = 1_000;
+const MAX_CACHED_TREE_ENTRIES: usize = 1_000_000;
 const MAX_WATCHED_ROOTS: usize = 8;
+
+/// 解析环境变量 `FASTSH_CACHE_MB` 指定的内存内容缓存上限（字节），并钳位到安全范围。
+///
+/// 默认 64 MB；大内存开发机可配置更高值（最高 2048 MB）以降低多大型仓库切换时的缓存淘汰。
+fn parse_cache_content_bytes(env_val: Option<&str>) -> usize {
+    let mb = env_val
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .map(|v| v.clamp(MIN_CACHE_CONTENT_MB, MAX_CACHE_CONTENT_MB))
+        .unwrap_or(DEFAULT_CACHE_CONTENT_MB);
+    mb * 1024 * 1024
+}
+
+/// 解析环境变量 `FASTSH_CACHE_MAX_ENTRIES` 指定的单目录树最大缓存文件条目数。
+fn parse_max_tree_entries(env_val: Option<&str>) -> usize {
+    env_val
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .map(|v| v.clamp(MIN_CACHED_TREE_ENTRIES, MAX_CACHED_TREE_ENTRIES))
+        .unwrap_or(DEFAULT_CACHED_TREE_ENTRIES)
+}
 
 #[derive(Clone, Debug)]
 pub struct CachedFileEntry {
@@ -208,6 +233,8 @@ pub struct WorkspaceCache {
     trees: Mutex<HashMap<TreeKey, Arc<TreeRecord>>>,
     watchers: Mutex<VecDeque<(PathBuf, Arc<DirWatcher>)>>,
     contents: RwLock<ContentLru>,
+    max_content_bytes: usize,
+    max_tree_entries: usize,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -220,11 +247,18 @@ pub fn global() -> &'static WorkspaceCache {
             .ok()
             .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
             .unwrap_or(false);
+        let max_content_bytes =
+            parse_cache_content_bytes(std::env::var("FASTSH_CACHE_MB").ok().as_deref());
+        let max_tree_entries = parse_max_tree_entries(
+            std::env::var("FASTSH_CACHE_MAX_ENTRIES").ok().as_deref(),
+        );
         WorkspaceCache {
             enabled: AtomicBool::new(!disabled),
             trees: Mutex::new(HashMap::new()),
             watchers: Mutex::new(VecDeque::new()),
-            contents: RwLock::new(ContentLru::new(MAX_CACHE_CONTENT_BYTES)),
+            contents: RwLock::new(ContentLru::new(max_content_bytes)),
+            max_content_bytes,
+            max_tree_entries,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -443,7 +477,7 @@ impl WorkspaceCache {
         skipped_ignored: usize,
         walk_ticket: Option<(Arc<DirWatcher>, u64)>,
     ) {
-        if !self.is_enabled() || entries.len() > MAX_CACHED_TREE_ENTRIES {
+        if !self.is_enabled() || entries.len() > self.max_tree_entries {
             return;
         }
         let canon_root = canonical_key(root);
@@ -637,6 +671,11 @@ impl WorkspaceCache {
             self.hits.load(Ordering::Relaxed),
             self.misses.load(Ordering::Relaxed),
         )
+    }
+
+    /// 返回当前生效的内容 LRU 缓存上限（字节），供 `fastsh doctor` 诊断展示。
+    pub fn capacity_bytes(&self) -> usize {
+        self.max_content_bytes
     }
 }
 
@@ -953,5 +992,20 @@ mod tests {
 
         cache.unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cache_capacity_env_parsers_clamp_and_fallback_cleanly() {
+        assert_eq!(parse_cache_content_bytes(None), 64 * 1024 * 1024);
+        assert_eq!(parse_cache_content_bytes(Some("256")), 256 * 1024 * 1024);
+        assert_eq!(parse_cache_content_bytes(Some("1")), 4 * 1024 * 1024);
+        assert_eq!(parse_cache_content_bytes(Some("99999")), 2048 * 1024 * 1024);
+        assert_eq!(parse_cache_content_bytes(Some("0")), 64 * 1024 * 1024);
+        assert_eq!(parse_cache_content_bytes(Some("bad")), 64 * 1024 * 1024);
+
+        assert_eq!(parse_max_tree_entries(None), 50_000);
+        assert_eq!(parse_max_tree_entries(Some("200000")), 200_000);
+        assert_eq!(parse_max_tree_entries(Some("10")), 1_000);
+        assert_eq!(parse_max_tree_entries(Some("99999999")), 1_000_000);
     }
 }

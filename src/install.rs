@@ -712,6 +712,8 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget], soft_rules: b
         || homes.user_profile.join(".claude").is_dir();
     let gemini_dir = homes.user_profile.join(".gemini");
     let agy_ide_dir = gemini_dir.join("antigravity");
+    let codex_dir = homes.user_profile.join(".codex");
+    let codex_detected = codex_dir.join("config.toml").is_file() || codex_dir.is_dir();
     let zcode_dir = homes.user_profile.join(".zcode");
     let dsh_dir = homes.user_profile.join(".dsh");
     let dsh_detected =
@@ -759,6 +761,12 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget], soft_rules: b
             path: agy_ide_dir.join("global_workflows").join("fastsh.md"),
             content: generic_rule,
             detected: agy_ide_dir.is_dir(),
+        },
+        RuleTarget::MarkedBlock {
+            agent_id: "codex",
+            path: codex_dir.join("AGENTS.md"),
+            content: generic_rule,
+            detected: codex_detected,
         },
         RuleTarget::MarkedBlock {
             agent_id: "zcode",
@@ -3907,6 +3915,49 @@ model:
         )
         .unwrap_err();
         assert!(err.contains("unsupported --agent"), "err: {err}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_writes_and_cleans_codex_agents_md_rule_preserving_existing_content() {
+        let (base, homes) = temp_homes("codex_agents_md_rule");
+        let exe = base.join("bin").join("fastsh.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"MZ-test").unwrap();
+
+        let codex_dir = homes.user_profile.join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let codex_cfg = codex_dir.join("config.toml");
+        fs::write(&codex_cfg, "[mcp_servers.other]\ncommand = 'keep.exe'\n").unwrap();
+
+        let codex_agents = codex_dir.join("AGENTS.md");
+        let orig_agents = "# My Custom Codex Rules\n- Keep existing instructions intact.\n";
+        fs::write(&codex_agents, orig_agents).unwrap();
+
+        let agents = vec!["codex".to_string()];
+        let out = run_install_with_options(
+            &homes,
+            &exe,
+            &InstallOptions {
+                soft_rules: true,
+                agents: &agents,
+                in_place: true,
+                ..InstallOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(out.contains("Codex CLI"), "out: {out}");
+
+        let updated = fs::read_to_string(&codex_agents).unwrap();
+        assert!(updated.contains("My Custom Codex Rules"), "updated: {updated}");
+        assert!(updated.contains("<!-- fastsh:start -->"), "updated: {updated}");
+        assert!(updated.contains("Read-Only First"), "updated: {updated}");
+
+        // 卸载后应仅清理标记块，完整恢复用户原有 AGENTS.md
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let restored = fs::read_to_string(&codex_agents).unwrap();
+        assert_eq!(restored, orig_agents);
 
         let _ = fs::remove_dir_all(&base);
     }

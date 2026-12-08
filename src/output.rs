@@ -135,7 +135,12 @@ pub fn strip_ansi(input: &str) -> String {
 
 pub(crate) fn is_critical_signal_line(trimmed: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
-    lower.contains("failed")
+    // 保留 Rust 错误源码定位指针与诊断注释，防止折叠构建刷屏时误丢上下文
+    trimmed.starts_with("--> ")
+        || lower.starts_with("error[")
+        || lower.starts_with("note:")
+        || lower.starts_with("help:")
+        || lower.contains("failed")
         || lower.contains("error")
         || lower.contains("panic")
         || lower.contains("warning:")
@@ -143,6 +148,53 @@ pub(crate) fn is_critical_signal_line(trimmed: &str) -> bool {
         || lower.contains("assertion")
         || lower.starts_with("fail ")
         || lower.contains(" exit ")
+}
+
+/// 判断单行是否为 CMake（`[ 42%] ...`）或 Ninja（`[12/80] ...`）编译进度行。
+fn is_cmake_or_ninja_progress(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix('[') else {
+        return false;
+    };
+    let Some((inner, after)) = rest.split_once(']') else {
+        return false;
+    };
+    let inner = inner.trim();
+    let valid_counter = if let Some(pct) = inner.strip_suffix('%') {
+        !pct.is_empty() && pct.bytes().all(|b| b.is_ascii_digit())
+    } else if let Some((cur, total)) = inner.split_once('/') {
+        !cur.is_empty()
+            && !total.is_empty()
+            && cur.bytes().all(|b| b.is_ascii_digit())
+            && total.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        false
+    };
+    valid_counter && after.starts_with(' ')
+}
+
+/// 判断单行是否为嵌入式或桌面 C/C++ 编译器的纯命令回显行（不含告警与报错）。
+fn is_c_compiler_command_line(trimmed: &str) -> bool {
+    const COMPILERS: &[&str] = &[
+        "arm-none-eabi-gcc ",
+        "arm-none-eabi-g++ ",
+        "gcc ",
+        "g++ ",
+        "clang ",
+        "clang++ ",
+        "cc ",
+        "c++ ",
+    ];
+    COMPILERS.iter().any(|p| trimmed.starts_with(p)) && trimmed.contains(" -c ")
+}
+
+/// 判断单行是否为前端打包工具（Vite / Rollup / npm / pnpm）的高频刷屏进度行。
+fn is_frontend_build_chatter(trimmed: &str) -> bool {
+    trimmed.starts_with("transforming (")
+        || trimmed.starts_with("rendering chunks (")
+        || trimmed.starts_with("computing gzip size")
+        || trimmed.starts_with("npm http fetch ")
+        || trimmed.starts_with("Progress: resolved ")
+        || (trimmed.starts_with("dist/") && trimmed.contains(" kB") && trimmed.contains("gzip:"))
 }
 
 pub(crate) fn is_build_chatter(trimmed: &str) -> bool {
@@ -154,7 +206,17 @@ pub(crate) fn is_build_chatter(trimmed: &str) -> bool {
             || trimmed.starts_with("Blocking waiting for file lock")
             || trimmed.starts_with("Locking ")
             || trimmed.starts_with("Fresh ")
-            || trimmed.starts_with("Checking "))
+            || trimmed.starts_with("Checking ")
+            || trimmed.starts_with("Documenting ")
+            || trimmed.starts_with("Scraping ")
+            || trimmed.starts_with("Packaging ")
+            || trimmed.starts_with("Archiving ")
+            || trimmed.starts_with("Verifying ")
+            || (trimmed.starts_with("make[")
+                && (trimmed.contains("Entering directory") || trimmed.contains("Leaving directory")))
+            || is_cmake_or_ninja_progress(trimmed)
+            || is_c_compiler_command_line(trimmed)
+            || is_frontend_build_chatter(trimmed))
 }
 
 pub(crate) fn is_passing_test_line(trimmed: &str) -> bool {
@@ -1182,5 +1244,32 @@ mod tests {
             default_run_max_output_bytes_with_env("antigravity", Some("not-a-num")),
             DEFAULT_ANTIGRAVITY_RUN_MAX_OUTPUT_BYTES
         );
+    }
+
+    #[test]
+    fn fold_compact_collapses_gcc_cmake_and_vite_chatter_while_keeping_errors() {
+        let log = "\
+[ 10%] Building C object Core/Src/main.c.obj
+[ 20%] Building C object Core/Src/modbus.c.obj
+[ 30%] Building C object Core/Src/crc.c.obj
+arm-none-eabi-gcc -mcpu=cortex-m4 -O2 -c Core/Src/adc.c -o build/adc.o
+arm-none-eabi-gcc -mcpu=cortex-m4 -O2 -c Core/Src/tim.c -o build/tim.o
+[ 60%] Linking C executable firmware.elf
+error[E0308]: mismatched types
+ --> crates/bwcm-core/src/lib.rs:42:12
+note: expected `u16`, found `i32`
+dist/assets/index-1.js   12.34 kB │ gzip: 4.10 kB
+dist/assets/index-2.js   22.10 kB │ gzip: 7.20 kB
+dist/assets/index-3.js   18.50 kB │ gzip: 5.80 kB
+dist/assets/index-4.js   11.00 kB │ gzip: 3.40 kB
+dist/assets/index-5.js   19.20 kB │ gzip: 6.10 kB
+dist/assets/index-6.js   14.80 kB │ gzip: 4.90 kB
+";
+        let folded = fold_compact(log);
+        assert!(folded.contains("[folded 6 build/compile progress lines]"), "folded:\n{folded}");
+        assert!(folded.contains("error[E0308]: mismatched types"), "folded:\n{folded}");
+        assert!(folded.contains("--> crates/bwcm-core/src/lib.rs:42:12"), "folded:\n{folded}");
+        assert!(folded.contains("note: expected `u16`, found `i32`"), "folded:\n{folded}");
+        assert!(folded.matches("[folded 6 build/compile progress lines]").count() == 2, "folded:\n{folded}");
     }
 }
