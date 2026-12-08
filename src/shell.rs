@@ -1689,7 +1689,10 @@ fn literal_simple_command(list: &SequentialList) -> Option<(String, Vec<String>)
     Some((args.remove(0), args))
 }
 
-async fn try_direct_builtin(
+/// Execute simple literal commands without constructing a shell and a second pair of
+/// output pipes. The caller has already validated the AST and handles timeouts and
+/// job-specific environments on the full shell path.
+async fn try_direct_command(
     list: &SequentialList,
     cwd: &Path,
     root: Option<&Path>,
@@ -1700,15 +1703,16 @@ async fn try_direct_builtin(
         return Ok(None);
     };
     let lower = name.to_ascii_lowercase();
-    // deno looks up echo/pwd/true/false/: case-sensitively. Unknown pwd flags stay there.
-    if !is_fast_builtin(&lower)
-        || (matches!(lower.as_str(), "echo" | "true" | "false" | ":" | "pwd") && name != lower)
-        || (lower == "pwd" && args.iter().any(|a| a.starts_with('-')))
-    {
+    // Reserved builtins and history syntax need Deno's own dispatch and diagnostics.
+    let external = !is_builtin_name(&name) && !name.is_empty() && !name.starts_with('!');
+    let direct_builtin = is_fast_builtin(&lower)
+        && (!matches!(lower.as_str(), "echo" | "true" | "false" | ":" | "pwd") || name == lower)
+        && (lower != "pwd" || !args.iter().any(|a| a.starts_with('-')));
+    if !external && !direct_builtin {
         return Ok(None);
     }
     let stats = Arc::new(ExecStats::default());
-    stats.used_builtin.store(true, Ordering::Relaxed);
+    stats.used_builtin.store(direct_builtin, Ordering::Relaxed);
     let ctx = ExecCtx {
         stats: stats.clone(),
         root: root.map(|p| p.to_path_buf()),
@@ -1719,20 +1723,27 @@ async fn try_direct_builtin(
         dispatch_subcommand(&lower, &args, cwd, &HashMap::new(), &ctx)
     } else {
         let cwd_owned = cwd.to_path_buf();
-        let lower_owned = lower.clone();
         let ctx_owned = ctx.clone();
         tokio::task::spawn_blocking(move || {
-            dispatch_subcommand(&lower_owned, &args, &cwd_owned, &HashMap::new(), &ctx_owned)
+            // ShellState normalizes Windows environment keys and sets PWD to the job's
+            // working directory. Preserve both for children, including batch wrappers.
+            let mut env = HashMap::new();
+            if external {
+                env = runner_win::cached_process_env().into_iter()
+                    .map(|(key, value)| (key.to_ascii_uppercase(), value)).collect();
+                env.insert(OsString::from("PWD"), cwd_owned.as_os_str().to_owned());
+            }
+            dispatch_subcommand(&name, &args, &cwd_owned, &env, &ctx_owned)
         })
         .await
-        .map_err(|e| anyhow::anyhow!("direct builtin task failed: {e}"))?
+        .map_err(|e| anyhow::anyhow!("direct command task failed: {e}"))?
     };
     if used_external {
         stats.used_external.store(true, Ordering::Relaxed);
     }
     let elapsed = start.elapsed();
     Ok(Some(RunOutput {
-        stdout, stderr, exit_code, used_builtin: true, timed_out: false,
+        stdout, stderr, exit_code, used_builtin: direct_builtin, timed_out: stats.timed_out.load(Ordering::Relaxed),
         elapsed_ms: elapsed.as_millis(), elapsed_us: elapsed.as_micros(),
         used_external: stats.used_external.load(Ordering::Relaxed),
         reaped_helpers: stats.reaped_helpers.load(Ordering::Relaxed),
@@ -1794,7 +1805,7 @@ async fn run_command_with_root_env_and_files(
     }
     let allowed_read_files = Arc::new(allowed_read_files);
     if timeout_ms.is_none() && extra_env.is_none_or(|env| env.is_empty()) {
-        if let Some(out) = try_direct_builtin(&list, &resolved_cwd, root_owned.as_deref(), &allowed_read_files, start).await? {
+        if let Some(out) = try_direct_command(&list, &resolved_cwd, root_owned.as_deref(), &allowed_read_files, start).await? {
             return Ok(out);
         }
     }
@@ -2361,11 +2372,10 @@ impl ShellCommand for SearchCommand {
             let env = context.state.env_vars().clone();
             let mut stdout = context.stdout;
             let mut stderr = context.stderr;
-            let has_stdin = stdin_is_connected(&context.stdin);
-            let mut stdin = context.stdin;
+            let stdin = stdin_is_connected(&context.stdin).then_some(context.stdin);
 
             let code = tokio::task::spawn_blocking(move || {
-                match run_search_sync(is_rg, &args, &cwd, has_stdin, &mut stdin, Some(&env), &ctx) {
+                match run_search_sync(is_rg, &args, &cwd, stdin, Some(&env), &ctx) {
                     Ok((code, out, err)) => {
                         if !out.is_empty() {
                             let _ = stdout.write_all(out.as_bytes());
@@ -2587,8 +2597,7 @@ fn run_search_sync(
     is_rg: bool,
     args: &[String],
     cwd: &Path,
-    has_stdin: bool,
-    stdin: &mut ShellPipeReader,
+    stdin: Option<ShellPipeReader>,
     env: Option<&HashMap<OsString, OsString>>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
@@ -2833,7 +2842,7 @@ fn run_search_sync(
         return run_rg_files(&roots, cwd, hidden, no_ignore, max_depth, &globs, &types, stats);
     }
 
-    let roots: Vec<PathBuf> = if path_args.is_empty() && has_stdin {
+    let roots: Vec<PathBuf> = if path_args.is_empty() && stdin.is_some() {
         Vec::new()
     } else if path_args.is_empty() {
         vec![ctx
@@ -2871,7 +2880,6 @@ fn run_search_sync(
             max_depth,
             &globs,
             &types,
-            has_stdin,
             stdin,
         );
     }
@@ -2896,11 +2904,9 @@ fn run_search_sync(
     let bom_sniffing = encoding_mode.bom_sniffing();
 
     // Piped stdin search when no path arguments are given and stdin is connected
-    if path_args.is_empty() && has_stdin {
+    if let Some(stdin) = stdin.filter(|_| path_args.is_empty()) {
         let mut buf = Vec::new();
-        stdin
-            .clone()
-            .pipe_to(&mut buf)
+        stdin.pipe_to(&mut buf)
             .map_err(|e| (2, format!("{cmd_name}: stdin read error: {e}")))?;
         let line_nums = show_line_numbers.unwrap_or(false);
         let bin_det = if text_mode {
@@ -2994,8 +3000,6 @@ fn run_search_sync(
         }
     }
 
-    let permit = WalkPermit::acquire();
-    let apply_default_noise = !no_ignore && !root_has_gitignore(&roots);
     let cache = workspace_cache::global();
     let walk_ticket: Option<(Arc<DirWatcher>, u64)> =
         if roots.len() == 1 && roots[0].is_dir() && !quiet && cache.is_enabled() {
@@ -3004,7 +3008,6 @@ fn run_search_sync(
             None
         };
     let record_tree = walk_ticket.is_some();
-    let wb = build_walk(&roots, is_rg, hidden, no_ignore, max_depth, apply_default_noise, permit.threads());
 
     let results: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let collected_tree: Arc<Mutex<Vec<CachedFileEntry>>> = Arc::new(Mutex::new(Vec::new()));
@@ -3054,7 +3057,9 @@ fn run_search_sync(
         }
     }
 
-    wb.build_parallel().run(|| {
+    // Share filtering, encoding detection, binary handling and output formatting between
+    // explicit files and directory entries. Only directory walks need a pool of visitors.
+    let make_visitor = || {
         let matcher = matcher.clone();
         let results = results.clone();
         let collected_tree = collected_tree.clone();
@@ -3120,23 +3125,14 @@ fn run_search_sync(
             None
         };
 
-        Box::new(move |entry| {
+        move |path: &Path, ft: Option<fs::FileType>, depth: usize| {
             if quiet && found_any.load(Ordering::Relaxed) {
                 return WalkState::Quit;
             }
-            let entry = match entry {
-                Ok(e) => e,
-                Err(err) => {
-                    flush.local_errs.push(format!("{cmd_name}: {err}\n"));
-                    return WalkState::Continue;
-                }
-            };
-            let path = entry.path();
-            let ft = entry.file_type();
             let is_f = ft.map(|t| t.is_file()).unwrap_or(false);
             let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
             let is_l = ft.map(|t| t.is_symlink()).unwrap_or(false);
-            if record_tree && (is_f || (is_d && entry.depth() > 0)) {
+            if record_tree && (is_f || (is_d && depth > 0)) {
                 flush.local_tree.push(CachedFileEntry {
                     abs_path: path.to_path_buf(),
                     rel_path: format_path_display(&base_root, path),
@@ -3273,8 +3269,35 @@ fn run_search_sync(
             } else {
                 WalkState::Continue
             }
-        })
-    });
+        }
+    };
+
+    // The explicit path has already passed the workspace boundary check. A plain file
+    // is a depth-zero walk with one entry. Leave links and metadata failures to the
+    // walker so its link traversal and error reporting remain identical.
+    let direct_file_type = if single_file {
+        fs::symlink_metadata(&roots[0]).ok().map(|meta| meta.file_type()).filter(|ft| ft.is_file())
+    } else {
+        None
+    };
+    if let Some(ft) = direct_file_type {
+        make_visitor()(&roots[0], Some(ft), 0);
+    } else {
+        let permit = WalkPermit::acquire();
+        let apply_default_noise = !no_ignore && !root_has_gitignore(&roots);
+        let walk = build_walk(&roots, is_rg, hidden, no_ignore, max_depth, apply_default_noise, permit.threads());
+        walk.build_parallel().run(|| {
+            let mut visit = make_visitor();
+            let errors_for_walk = &errors;
+            Box::new(move |entry| match entry {
+                Ok(entry) => visit(entry.path(), entry.file_type(), entry.depth()),
+                Err(err) => {
+                    errors_for_walk.lock().unwrap_or_else(|e| e.into_inner()).push(format!("{cmd_name}: {err}\n"));
+                    WalkState::Continue
+                }
+            })
+        });
+    }
 
     let err_out = errors.lock().map_err(|_| (2, "lock poisoned".to_string()))?.concat();
     let code = search_exit_code(
@@ -3554,8 +3577,7 @@ fn run_rg_counts(
     max_depth: Option<usize>,
     globs: &[(bool, Pattern)],
     types: &[String],
-    has_stdin: bool,
-    stdin: &mut ShellPipeReader,
+    stdin: Option<ShellPipeReader>,
 ) -> Result<(i32, String, String), (i32, String)> {
     let mut counts = vec![0usize; patterns.len()];
     let all_lower = !patterns.iter().any(|p| p.chars().any(|c| c.is_uppercase()));
@@ -3636,10 +3658,10 @@ fn run_rg_counts(
         None
     };
     let errors = Mutex::new(Vec::new());
-    if roots.is_empty() && has_stdin {
+    if let Some(stdin) = stdin.filter(|_| roots.is_empty()) {
         let mut seen = vec![false; patterns.len()];
         for_each_decoded_line(
-            PipeReaderAdapter(stdin.clone()),
+            PipeReaderAdapter(stdin),
             encoding_mode,
             fallback_enc,
             text_mode,
@@ -7614,25 +7636,12 @@ pub(crate) fn dispatch_subcommand(
             return (c, o, e, false);
         }
         "rg" | "grep" => {
-            let is_rg = lower == "rg";
-            let (c, o, e) = run_with_captured_pipes(|mut stdin, _stdout, _stderr| {
-                match run_search_sync(is_rg, args, cwd, false, &mut stdin, Some(env), ctx) {
-                    Ok((code, out, err)) => {
-                        if !out.is_empty() {
-                            let _ = _stdout.write_all(out.as_bytes());
-                        }
-                        if !err.is_empty() {
-                            let _ = _stderr.write_all(err.as_bytes());
-                        }
-                        code
-                    }
-                    Err((code, err)) => {
-                        let _ = _stderr.write_line(&err);
-                        code
-                    }
-                }
-            });
-            return (c, o, e, false);
+            // This dispatcher has no input stream. Search already returns owned output,
+            // so no OS pipes, reader threads or intermediate byte copies are needed.
+            return match run_search_sync(lower == "rg", args, cwd, None, Some(env), ctx) {
+                Ok((code, out, err)) => (code, out, err, false),
+                Err((code, err)) => (code, String::new(), format!("{err}\n"), false),
+            };
         }
         "fd" => {
             return match run_fd_sync(args, cwd, ctx) {
@@ -7834,12 +7843,20 @@ pub(crate) fn dispatch_subcommand(
         &ctx.stats.abort_flag,
         ctx.abort_event.as_deref(),
     ) {
-        Ok(ext) => (
-            ext.exit_code,
-            String::from_utf8_lossy(&ext.stdout).into_owned(),
-            String::from_utf8_lossy(&ext.stderr).into_owned(),
-            true,
-        ),
+        Ok(ext) => {
+            // The native runner owns process isolation, pipe draining and cleanup on
+            // both execution paths. Include its cleanup result in the caller's report.
+            ctx.stats.reaped_helpers.fetch_add(ext.reaped_helpers, Ordering::Relaxed);
+            if ext.timed_out {
+                ctx.stats.timed_out.store(true, Ordering::Relaxed);
+            }
+            (
+                ext.exit_code,
+                String::from_utf8_lossy(&ext.stdout).into_owned(),
+                String::from_utf8_lossy(&ext.stderr).into_owned(),
+                true,
+            )
+        }
         Err(msg) => (1, String::new(), format!("{msg}\n"), true),
     }
 }
@@ -8320,6 +8337,52 @@ mod tests {
 
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn literal_external_matches_shell_environment_arguments_and_streams() {
+        let base = std::env::temp_dir().join(format!("fastsh_literal_ext_{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let script = base.join("check args.cmd");
+        // Exercise the batch wrapper's quoting, the job's PWD, both output streams and
+        // a failing exit code. A timeout deliberately selects the full shell as oracle.
+        fs::write(&script, b"@echo off\r\necho [%~1][%~2][%~3]\r\necho %PWD%\r\necho diagnostics 1>&2\r\nexit /b 7\r\n").unwrap();
+        let cwd = base.to_string_lossy();
+        let command = r#""./check args.cmd" "two words" "" "*.txt""#;
+        let direct = run_command(command, Some(&cwd), None).await.unwrap();
+        let shell = run_command(command, Some(&cwd), Some(10_000)).await.unwrap();
+        assert_eq!(direct.exit_code, 7);
+        assert_eq!(direct.exit_code, shell.exit_code);
+        assert_eq!(direct.stdout, shell.stdout);
+        assert!(direct.stdout.contains("[two words][][*.txt]"), "{}", direct.stdout);
+        assert!(direct.stdout.to_lowercase().contains(&cwd.to_lowercase()));
+        assert_eq!(direct.stderr, shell.stderr);
+        assert!(direct.stderr.contains("diagnostics"));
+        assert!(direct.used_external && !direct.used_builtin && !direct.timed_out);
+        fs::remove_file(script).unwrap();
+        fs::remove_dir(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_file_search_preserves_filters_prefixes_and_fresh_contents() {
+        let base = std::env::temp_dir().join(format!("fastsh_explicit_file_{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("sample.txt");
+        let cwd = base.to_string_lossy();
+        fs::write(&path, "before\nhit\nafter\n").unwrap();
+        let found = run_command("rg -H -C 1 hit sample.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(found.exit_code, 0);
+        assert_eq!(found.stdout, "sample.txt-1-before\nsample.txt:2:hit\nsample.txt-3-after\n");
+        let filtered = run_command("rg -g '*.rs' hit sample.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(filtered.exit_code, 1);
+        assert!(filtered.stdout.is_empty() && filtered.stderr.is_empty());
+        // An ordinary external write must be visible immediately to the next explicit lookup.
+        fs::write(&path, "miss\n").unwrap();
+        let changed = run_command("rg -c hit sample.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(changed.exit_code, 1);
+        assert!(changed.stdout.is_empty() && changed.stderr.is_empty());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(base).unwrap();
     }
 
     #[tokio::test]
