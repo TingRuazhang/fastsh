@@ -835,6 +835,34 @@ fn digest_for_run(out: &RunOutput, body: &str, body_budget: usize) -> String {
     }
 }
 
+// Keep the execution streams for dependencies and metrics. These response views are
+// applied after the scheduler finishes and still obey the shared batch byte budget.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(rename_all = "snake_case")]
+pub enum JobOutput {
+    #[default]
+    Full,
+    Summary,
+    OnError,
+}
+
+/// Include a bounded preview from each stream so stderr-only tools such as Cargo still
+/// have a useful summary. Limit the input before stripping ANSI to avoid copying huge lines.
+fn summarize_job(run: &RunOutput) -> String {
+    const PREVIEW_BYTES: usize = 160;
+    let mut summary = format!("[ok · {} B stdout, {} B stderr]\n", run.stdout.len(), run.stderr.len());
+    for (label, stream) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
+        if let Some(line) = stream.lines().rfind(|line| !line.trim().is_empty()) {
+            let end = floor_char_boundary(line, PREVIEW_BYTES);
+            let preview = strip_ansi(&line[..end]);
+            let suffix = if end < line.len() { "…" } else { "" };
+            summary.push_str(&format!("{label}: {preview}{suffix}\n"));
+        }
+    }
+    summary
+}
+
 /// Formats `run_batch` output while enforcing an optional total byte budget across all jobs
 /// with proportional per-job fairness (short jobs stay 100% verbatim).
 #[cfg(test)]
@@ -844,7 +872,7 @@ pub fn format_budgeted_batch(
     total_budget: usize,
     compact: bool,
 ) -> String {
-    format_budgeted_batch_measured(batch, jobs, total_budget, compact).text
+    format_budgeted_batch_measured(batch, jobs, total_budget, compact, &[]).text
 }
 
 pub fn format_budgeted_batch_measured(
@@ -852,6 +880,7 @@ pub fn format_budgeted_batch_measured(
     jobs: &[BatchJob],
     total_budget: usize,
     compact: bool,
+    modes: &[JobOutput],
 ) -> FormattedOutput {
     let mut headers = Vec::with_capacity(jobs.len());
     let mut bodies = Vec::with_capacity(jobs.len());
@@ -879,7 +908,7 @@ pub fn format_budgeted_batch_measured(
     };
     headers.extend(build_headers(MAX_CMD_HEADER_CHARS));
 
-    for res in &batch.results {
+    for (index, res) in batch.results.iter().enumerate() {
         match res {
             Ok(run) => {
                 if run.used_external {
@@ -892,10 +921,24 @@ pub fn format_budgeted_batch_measured(
                     error_count += 1;
                 }
                 exit_failed_flags.push(failed);
-                has_both_streams_flags.push(!run.stdout.is_empty() && !run.stderr.is_empty());
-                bodies.push(prepare_run_body(run, compact));
+                // Select a view only after execution. For a failed or timed-out job the
+                // usual formatter retains both streams and the exit status, even in on_error.
+                let mode = if failed {
+                    JobOutput::Full
+                } else {
+                    modes.get(index).copied().unwrap_or_default()
+                };
+                let body = match mode {
+                    JobOutput::Full => prepare_run_body(run, compact),
+                    JobOutput::Summary => summarize_job(run),
+                    JobOutput::OnError => "[ok]\n".to_owned(),
+                };
+                let full = mode == JobOutput::Full;
+                has_both_streams_flags.push(full && !run.stdout.is_empty() && !run.stderr.is_empty());
+                bodies.push(body);
                 footers.push(run.timing_footer());
-                src_refs.push(run.source_ref.as_ref());
+                // A compacted web result must not re-expand a successful summary from cache.
+                src_refs.push(if full { run.source_ref.as_ref() } else { None });
             }
             Err(err) => {
                 error_count += 1;
@@ -1185,6 +1228,46 @@ mod tests {
             web_hits: 0,
             web_cached_hits: 0,
         }
+    }
+
+    #[test]
+    fn batch_success_modes_preserve_failures_timeouts_and_skips() {
+        let make_job = |cmd: &str| BatchJob {
+            id: None, cmd: cmd.into(), cwd: None, timeout_ms: None,
+            after: Vec::new(), after_any: Vec::new(),
+        };
+        let jobs = ["one", "two", "three", "four", "five", "six"].map(make_job);
+        let mut summarized = mk_run(&format!("discarded first line\n{}", "界".repeat(80)));
+        summarized.stderr = "discarded first warning\nlast warning\n".into();
+        let mut failed = mk_run("failed stdout");
+        failed.stderr = "failure details".into();
+        failed.exit_code = 7;
+        let mut timeout = mk_run("timeout details");
+        timeout.timed_out = true;
+        let batch = BatchOutput {
+            results: vec![Ok(mk_run("hidden intermediate")), Ok(summarized), Ok(failed), Ok(timeout),
+                          Err("skipped: dependency failed".into()), Ok(mk_run("final answer"))],
+            total_elapsed_ms: 5,
+        };
+        let modes = [JobOutput::OnError, JobOutput::Summary, JobOutput::OnError,
+                     JobOutput::Summary, JobOutput::OnError, JobOutput::Full];
+        let full = format_budgeted_batch(&batch, &jobs, 0, false);
+        assert_eq!(full, format_budgeted_batch_measured(&batch, &jobs, 0, false,
+                                                         &[JobOutput::Full; 6]).text);
+
+        // Visible success projections still pass through the same total response budget.
+        // With a normal budget, failures, timeout and skip reasons must survive verbatim.
+        let out = format_budgeted_batch_measured(&batch, &jobs, 8800, false, &modes);
+        assert!(!out.spilled);
+        for expected in ["[ok]", "界…", "stderr: last warning", "failed stdout", "failure details",
+                         "exit 7", "timeout details", "timed out", "skipped: dependency failed", "final answer"] {
+            assert!(out.text.contains(expected), "{expected}: {}", out.text);
+        }
+        for hidden in ["hidden intermediate", "discarded first line", "discarded first warning"] {
+            assert!(!out.text.contains(hidden));
+        }
+        let capped = format_budgeted_batch_measured(&batch, &jobs, 110, false, &modes);
+        assert!(capped.sent_bytes <= 110);
     }
 
     #[test]

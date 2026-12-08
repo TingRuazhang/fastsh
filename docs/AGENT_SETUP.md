@@ -38,6 +38,7 @@ Paste into rules/instructions for Cursor, Windsurf, Codex CLI, or Claude Desktop
 
 - Default to `fastsh` MCP (`run`, `run_batch`, `session`) over PowerShell/Bash for searches, file counts, log/JSON inspection, multi-step checks, and web docs.
 - Batch independent commands in `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs: [{id, cmd, after: ["prev"]}]` via `$OUT_prev` / `$FILE_prev`). Keep the default `8,800 B` cap unless you need more.
+- In detailed batch jobs, set `output: "on_error"` for intermediate data or `output: "summary"` for stream sizes and last-line previews. Successful jobs suppress or summarize both stdout and stderr. Use the default `full` to inspect successful warnings. Failed, timed-out and skipped jobs keep their usual diagnostics within the batch budget. Downstream jobs can still read `$FILE_<id>` for complete stdout; `$OUT_<id>` keeps its usual 16 KiB limit.
 - Use zero-spawn built-ins instead of `python -c`: `rg` (`--counts`, `-N -I`), `fd -H --no-ignore -t f`, `fd ... | xargs wc -l | grep -v ' total$' | sort -rn`, `outline`, `slice file:A-B`, `awk`, `jq`, `sed`, `diff`, `stat`, `du`, `compact`.
 - Read web pages in 2 steps: `fetch <url>` for the `L...` map (1-hour cache), then `--query`, `--section`, `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).
 - Run servers/watchers via `session(action="start", cmd="...", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.

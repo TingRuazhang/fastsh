@@ -170,6 +170,9 @@ struct BatchJobArg {
     after: Option<Vec<String>>,
     /// Wait for these job IDs to finish (any exit status) before starting
     after_any: Option<Vec<String>>,
+    /// Success output only. Failures and dependency data are preserved.
+    #[serde(default)]
+    output: output::JobOutput,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -302,8 +305,13 @@ impl FastshMcp {
                 });
             }
         }
+        // Policies belong to the response, not to the scheduler. Shorthand commands come
+        // first when both forms are supplied, and always retain their existing full output.
+        let mut modes = Vec::new();
         if let Some(obj_jobs) = args.jobs {
+            modes.resize(jobs.len(), output::JobOutput::Full);
             for j in obj_jobs {
+                modes.push(j.output);
                 jobs.push(BatchJob {
                     id: j.id,
                     cmd: j.cmd,
@@ -329,7 +337,7 @@ impl FastshMcp {
             fail_fast,
         )
         .await;
-        let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
+        let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact, &modes);
         let ev = metrics::build_batch_event(&self.client(), "batch", &jobs, &batch_out, &measured);
         metrics::record_event(&ev);
         let all_failed = !batch_out.results.is_empty()
@@ -742,6 +750,30 @@ mod tests {
         let raw = serde_json::to_string(&tools).unwrap();
         assert!(!raw.contains("\"anyOf\""), "schema must not use anyOf for Gemini/Antigravity compatibility");
         assert!(!raw.contains("\"oneOf\""), "schema must not use oneOf for Gemini/Antigravity compatibility");
+    }
+
+    #[tokio::test]
+    async fn batch_output_modes_keep_shorthand_order_and_dependency_stdout() {
+        // Use a literal command that does not contain the hidden value itself: echoed
+        // command headers remain visible even when the successful body is suppressed.
+        let dir = std::env::temp_dir().join(format!("fastsh_batch_reply_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("input.txt"), "private-intermediate-line\n".repeat(1200)).unwrap();
+        let args: RunBatchArgs = serde_json::from_value(serde_json::json!({
+            "cwd": dir, "cmds": ["echo shorthand"], "jobs": [
+                {"id": "source", "cmd": "cat input.txt", "output": "on_error"},
+                {"cmd": "wc -l < \"$FILE_source\"", "after": ["source"]}
+            ]
+        })).unwrap();
+        let response = FastshMcp::new(None).run_batch(Parameters(args)).await.unwrap();
+        let json = serde_json::to_value(response).unwrap();
+        let text = json["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("shorthand ===\nshorthand\n"), "{text}");
+        assert!(text.contains("cat input.txt ===\n[ok]"), "{text}");
+        assert!(text.lines().any(|line| line.trim() == "1200"), "{text}");
+        assert!(!text.contains("private-intermediate-line") && !text.contains("batch output capped"));
+        std::fs::remove_file(dir.join("input.txt")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

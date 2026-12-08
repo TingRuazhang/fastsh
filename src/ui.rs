@@ -833,6 +833,7 @@ fn run_selftest_events(ledger_path: &Path) -> Result<usize, String> {
             &jobs,
             output::DEFAULT_BATCH_MAX_OUTPUT_BYTES,
             false,
+            &[],
         );
         let ev2 = metrics::build_batch_event("cli", "batch", &jobs, &batch_out, &fmt2);
         Ok::<_, String>((ev1, ev2))
