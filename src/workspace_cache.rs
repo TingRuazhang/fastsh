@@ -673,14 +673,33 @@ impl WorkspaceCache {
         Ok(bytes)
     }
 
-    pub fn put_file_bytes_batch(&self, items: Vec<(PathBuf, u64, u128, Arc<Vec<u8>>)>) {
+    /// 批量写入单目录遍历捕获的文件字节，并与 `put_tree` 使用同一规范化根路径对齐 LRU 键。
+    ///
+    /// 在 Windows 8.3 短路径（如 `C:\Users\RUNNER~1\...`）或符号链接目录下，统一将
+    /// `raw_root` 前缀重映射为 `canonical_key(raw_root)`，避免热搜查表键名错位。
+    pub fn put_file_bytes_batch_under(
+        &self,
+        raw_root: &Path,
+        items: Vec<(PathBuf, u64, u128, Arc<Vec<u8>>)>,
+    ) {
         if !self.is_enabled() || items.is_empty() {
             return;
         }
+        let canon_root = canonical_key(raw_root);
         let mut lru = self.contents.write();
         for (p, size, mtime_ns, bytes) in items {
             if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES {
-                lru.insert(lru_key(&p), size, mtime_ns, bytes);
+                let rel = crate::shell::format_path_display(raw_root, &p);
+                let normalized = if !rel.is_empty()
+                    && rel != "."
+                    && !rel.starts_with("..")
+                    && !Path::new(&rel).is_absolute()
+                {
+                    canon_root.join(rel.replace('/', "\\"))
+                } else {
+                    p
+                };
+                lru.insert(lru_key(&normalized), size, mtime_ns, bytes);
             }
         }
     }

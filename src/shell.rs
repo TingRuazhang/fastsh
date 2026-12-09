@@ -4008,7 +4008,7 @@ fn run_search_sync(
             Some(ticket),
         );
         let batch_bytes = std::mem::take(&mut *collected_bytes.lock().unwrap_or_else(|e| e.into_inner()));
-        cache.put_file_bytes_batch(batch_bytes);
+        cache.put_file_bytes_batch_under(&roots[0], batch_bytes);
     }
 
     if quiet {
@@ -4740,7 +4740,7 @@ fn run_rg_counts(
             let t = std::mem::take(&mut *tree_entries.lock().unwrap_or_else(|e| e.into_inner()));
             cache.put_tree(&roots[0], hidden, no_ignore, max_depth, t, 0, Some(ticket));
             let b = std::mem::take(&mut *bytes_shared.lock().unwrap_or_else(|e| e.into_inner()));
-            cache.put_file_bytes_batch(b);
+            cache.put_file_bytes_batch_under(&roots[0], b);
         }
         counts = std::mem::take(&mut *counts_shared.lock().unwrap_or_else(|e| e.into_inner()));
     }
