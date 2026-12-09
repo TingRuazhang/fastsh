@@ -5,7 +5,7 @@ use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::future::join_all;
@@ -14,6 +14,8 @@ use htmd::element_handler::{ElementHandler, HandlerResult, Handlers};
 use htmd::{Element, HtmlToMarkdown};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ETAG, IF_NONE_MATCH, LOCATION};
 use reqwest::{Client, Method, NoProxy, Proxy, StatusCode, Url};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -40,6 +42,8 @@ struct ProxySpec {
     https_proxy: Option<String>,
     all_proxy: Option<String>,
     no_proxy: Option<String>,
+    /// 可选自定义 PEM CA 证书包路径（来自 `FASTSH_CA_BUNDLE`/`SSL_CERT_FILE`/`REQUESTS_CA_BUNDLE`）。
+    ca_bundle: Option<String>,
 }
 
 impl ProxySpec {
@@ -287,7 +291,7 @@ fn read_windows_system_proxy() -> (Option<String>, Option<String>) {
     (None, None)
 }
 
-/// 按确定优先级解析当前请求生效的代理配置：
+/// 按确定优先级解析当前请求生效的代理配置与可选自定义 CA 路径：
 /// `--no-proxy` > `--proxy` > `FASTSH_PROXY` > `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`
 /// （同时兼容行内 shell 变量与进程环境变量）> Windows 注册表实时系统代理。
 fn resolve_proxy_spec(
@@ -295,9 +299,14 @@ fn resolve_proxy_spec(
     no_proxy_forced: bool,
     env: Option<&HashMap<OsString, OsString>>,
 ) -> ProxySpec {
+    let ca_bundle = lookup_nonempty_env(
+        env,
+        &["FASTSH_CA_BUNDLE", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"],
+    );
     if no_proxy_forced {
         return ProxySpec {
             no_proxy_forced: true,
+            ca_bundle,
             ..Default::default()
         };
     }
@@ -308,6 +317,7 @@ fn resolve_proxy_spec(
             no_proxy_forced: false,
             explicit_proxy: Some(p),
             no_proxy: no_proxy_env.or_else(|| Some(DEFAULT_LOCAL_NO_PROXY.to_string())),
+            ca_bundle,
             ..Default::default()
         };
     }
@@ -319,6 +329,7 @@ fn resolve_proxy_spec(
             no_proxy_forced: false,
             explicit_proxy: Some(p),
             no_proxy: no_proxy_env.or_else(|| Some(DEFAULT_LOCAL_NO_PROXY.to_string())),
+            ca_bundle,
             ..Default::default()
         };
     }
@@ -338,6 +349,7 @@ fn resolve_proxy_spec(
             https_proxy,
             all_proxy,
             no_proxy: no_proxy_env.or_else(|| Some(DEFAULT_LOCAL_NO_PROXY.to_string())),
+            ca_bundle,
         };
     }
 
@@ -357,11 +369,78 @@ fn resolve_proxy_spec(
                 https_proxy: https,
                 all_proxy: all,
                 no_proxy: np,
+                ca_bundle,
             };
         }
     }
 
-    ProxySpec::default()
+    ProxySpec {
+        ca_bundle,
+        ..Default::default()
+    }
+}
+
+/// 构造完全用户态的 `rustls::ClientConfig`（使用 `ring` 与内置 Mozilla `webpki-roots`）。
+///
+/// 为什么不依赖 Windows `SChannel`（`native-tls`）或 `rustls-platform-verifier`：
+/// 在 Windows 受限令牌 / ACL 沙箱（如 DSH 沙箱）中，调用系统 `SChannel` 的
+/// `AcquireCredentialsHandleW` 会立即以 `SEC_E_NO_CREDENTIALS` 失败，表现为代理
+/// `CONNECT 200` 建连后发出 0 字节即断开连接；系统证书校验 API 同样可能受沙箱限制。
+/// 采用纯用户态 `rustls` + 内存内嵌 `webpki-roots` 彻底消除对系统安全子系统的依赖，
+/// 同时允许通过 `FASTSH_CA_BUNDLE` / `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` 追加企业自定义 CA。
+fn build_rustls_client_config(ca_bundle: Option<&str>) -> Result<rustls::ClientConfig, String> {
+    // Windows +crt-static 场景下显式选用纯轻量 `ring` 后端，避免 `aws-lc-rs` 对 CMake/NASM 与动态 CRT 的依赖；
+    // rustls 0.23.48 将 `ring::default_provider` 标记为 deprecated 仅因不含后量子密钥交换算法。
+    #[allow(deprecated)]
+    let ring_provider = rustls::crypto::ring::default_provider();
+    let _ = ring_provider.clone().install_default();
+    let provider = Arc::new(ring_provider);
+
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    if let Some(bundle_path) = ca_bundle {
+        // 自定义 CA 加载失败时静默降级，确保公网 HTTPS 不被无效环境变量阻断
+        if let Ok(pem_bytes) = fs::read(bundle_path) {
+            let extra_certs: Vec<CertificateDer<'static>> =
+                CertificateDer::pem_slice_iter(&pem_bytes)
+                    .filter_map(Result::ok)
+                    .collect();
+            if !extra_certs.is_empty() {
+                let _ = root_store.add_parsable_certificates(extra_certs);
+            }
+        }
+    }
+
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed to configure TLS protocol versions: {e}"))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    // 显式保留 HTTP/2 与 HTTP/1.1 ALPN；reqwest 内部对代理自身 TLS 隧道会自动剥离 ALPN
+    tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(tls_cfg)
+}
+
+/// 展开 `std::error::Error::source()` 嵌套错误原因链，便于定位代理握手或 TLS 失败根因。
+fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    for _ in 0..8 {
+        let Some(e) = cur else {
+            break;
+        };
+        let msg = e.to_string().trim().to_string();
+        if !msg.is_empty() && !parts.iter().any(|prev| prev == &msg || prev.contains(&msg)) {
+            parts.push(msg);
+        }
+        cur = e.source();
+    }
+    if parts.is_empty() {
+        "unknown error".to_string()
+    } else {
+        parts.join(": ")
+    }
 }
 
 fn build_http_client(spec: &ProxySpec) -> Result<Client, String> {
@@ -372,9 +451,11 @@ fn build_http_client(spec: &ProxySpec) -> Result<Client, String> {
             "text/markdown, text/plain;q=0.9, text/html;q=0.8, application/json;q=0.7, */*;q=0.5",
         ),
     );
-    // 先禁用 reqwest 静态启动期代理快照，改由 ProxySpec 显式挂载实时生效的代理配置
+    let tls_cfg = build_rustls_client_config(spec.ca_bundle.as_deref())?;
+    // 先禁用 reqwest 静态启动期代理快照，改由 ProxySpec 显式挂载实时生效的代理配置与纯用户态 TLS
     let mut builder = Client::builder()
         .no_proxy()
+        .tls_backend_preconfigured(tls_cfg)
         .connect_timeout(Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS))
         .timeout(Duration::from_millis(DEFAULT_TOTAL_TIMEOUT_MS))
         .http2_adaptive_window(true)
@@ -1067,12 +1148,13 @@ async fn fetch_url_internal(
                     .summary_for_error()
                     .map(|p| format!(" (via proxy {p})"))
                     .unwrap_or_default();
+                let detail = format_error_chain(&e);
                 let reason = if e.is_timeout() {
                     format!("timed out after {}ms{proxy_note}", timeout.as_millis())
                 } else if e.is_connect() {
-                    format!("connection failed{proxy_note}: {e}")
+                    format!("connection failed{proxy_note}: {detail}")
                 } else {
-                    format!("{e}{proxy_note}")
+                    format!("{detail}{proxy_note}")
                 };
                 return fail_fetch(
                     start,
@@ -2348,6 +2430,12 @@ pub fn format_fetched_body(md: String, opts: &FetchOptions) -> String {
     }
 }
 
+/// 按字符数上限截断文本并附带清晰截断提示。
+///
+/// 为什么把换行回退窗口限制在 `min(cut_byte / 5, 200)`：
+/// 固定向前搜索 200 字节在 `--max-chars 40` 等较小预算下会大幅回退（例如只剩 25 字符），
+/// 导致展示长度与用户传入上限脱节；限制回退比例 ≤ 20% 并在实际展示字符数与上限不同时
+/// 显式标注 `(limit N)`，既兼顾整行美观又保证数值语义透明。
 pub fn apply_max_chars(text: String, max_chars: usize) -> String {
     if max_chars == 0 {
         return text;
@@ -2361,16 +2449,24 @@ pub fn apply_max_chars(text: String, max_chars: usize) -> String {
         .nth(max_chars)
         .map(|(idx, _)| idx)
         .unwrap_or(text.len());
-    let search_start = output::ceil_char_boundary(&text, cut_byte.saturating_sub(200)).min(cut_byte);
+    let max_snap_back = (cut_byte / 5).min(200);
+    let search_start = output::ceil_char_boundary(&text, cut_byte.saturating_sub(max_snap_back)).min(cut_byte);
     let snap = text[search_start..cut_byte]
         .rfind('\n')
         .map(|rel| search_start + rel)
+        .filter(|&pos| pos > 0)
         .unwrap_or(cut_byte);
-    let shown_chars = text[..snap].chars().count();
-    format!(
-        "{}\n\n[truncated at {shown_chars} / {total_chars} chars — pass --max-chars 0 for full output]",
-        text[..snap].trim_end()
-    )
+    let shown = text[..snap].trim_end();
+    let shown_chars = shown.chars().count();
+    if shown_chars == max_chars {
+        format!(
+            "{shown}\n\n[truncated at {shown_chars} / {total_chars} chars — pass --max-chars 0 for full output]"
+        )
+    } else {
+        format!(
+            "{shown}\n\n[truncated at {shown_chars} / {total_chars} chars (limit {max_chars}) — pass --max-chars 0 for full output]"
+        )
+    }
 }
 
 fn ensure_trailing_newline(mut s: String) -> String {
@@ -2668,7 +2764,7 @@ async fn query_provider(
             .timeout(timeout)
             .send()
             .await
-            .map_err(|e| e.to_string())?,
+            .map_err(|e| format_error_chain(&e))?,
         SearchProvider::Tavily(key) => client
             .post("https://api.tavily.com/search")
             .json(&serde_json::json!({
@@ -2680,7 +2776,7 @@ async fn query_provider(
             .timeout(timeout)
             .send()
             .await
-            .map_err(|e| e.to_string())?,
+            .map_err(|e| format_error_chain(&e))?,
         SearchProvider::Exa(key) => client
             .post("https://api.exa.ai/search")
             .header("x-api-key", key)
@@ -2692,7 +2788,7 @@ async fn query_provider(
             .timeout(timeout)
             .send()
             .await
-            .map_err(|e| e.to_string())?,
+            .map_err(|e| format_error_chain(&e))?,
         SearchProvider::Searxng(base) => {
             let url = format!("{}/search", base.trim_end_matches('/'));
             client
@@ -2702,7 +2798,7 @@ async fn query_provider(
                 .timeout(timeout)
                 .send()
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| format_error_chain(&e))?
         }
     };
 
@@ -3357,5 +3453,212 @@ mod tests {
         assert!(ov.contains(".corp.local") && ov.contains("127.0.0.1") && ov.contains("example.org"));
 
         proxy_srv.abort();
+        // 清理测试写入的内存与磁盘缓存，避免污染本机用户的 web 缓存目录
+        if let Ok(rt) = web_runtime() {
+            for u in [
+                "http://proxy-check.example/one",
+                "http://proxy-check.example/two",
+                "http://proxy-check.example/three",
+            ] {
+                remove_test_cache_entry(rt, u, false);
+            }
+        }
+    }
+
+    fn remove_test_cache_entry(rt: &WebRuntime, url: &str, raw: bool) {
+        let key = cache_key(url, raw);
+        if let Ok(mut mem) = rt.mem_cache.lock() {
+            mem.remove(&key);
+        }
+        let _ = fs::remove_file(rt.cache_dir.join(format!("{key}.txt")));
+        let _ = fs::remove_file(rt.cache_dir.join(format!("{key}.meta.json")));
+    }
+
+    #[tokio::test]
+    async fn https_over_http_connect_proxy_sends_rustls_client_hello() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        // 模拟 HTTP CONNECT 代理：收到 CONNECT 后回 200，再抓包断言紧随其后的首帧是有效 TLS ClientHello 且带 SNI
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<(String, Vec<u8>)>();
+        let srv = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = vec![0u8; 2048];
+            let n = sock.read(&mut req_buf).await.unwrap_or(0);
+            let connect_req = String::from_utf8_lossy(&req_buf[..n]).to_string();
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await;
+            let mut tls_buf = vec![0u8; 2048];
+            let m = tokio::time::timeout(Duration::from_secs(3), sock.read(&mut tls_buf))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or(0);
+            tls_buf.truncate(m);
+            let _ = tx.send((connect_req, tls_buf));
+        });
+
+        let res = fetch_url_with_env(
+            FetchOptions {
+                url: "https://tls-probe.example/path".into(),
+                fresh: true,
+                timeout_ms: Some(3_000),
+                proxy: Some(format!("http://{proxy_addr}")),
+                ..Default::default()
+            },
+            &HashMap::new(),
+        )
+        .await;
+        // 探针在读到 ClientHello 后直接断开，客户端应返回明确嵌套错误原因而非静默成功
+        assert_ne!(res.exit_code, 0);
+        let (connect_req, tls_bytes) = rx.await.expect("probe server must receive tunnel traffic");
+        assert!(
+            connect_req.starts_with("CONNECT tls-probe.example:443 HTTP/1.1"),
+            "unexpected CONNECT request: {connect_req}"
+        );
+        assert!(
+            tls_bytes.len() >= 5 && tls_bytes[0] == 0x16 && tls_bytes[1] == 0x03,
+            "expected TLS ClientHello after CONNECT 200, got {} bytes: {:?}",
+            tls_bytes.len(),
+            &tls_bytes[..tls_bytes.len().min(16)]
+        );
+        assert!(
+            tls_bytes
+                .windows(b"tls-probe.example".len())
+                .any(|w| w == b"tls-probe.example"),
+            "TLS ClientHello missing expected SNI hostname"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn https_over_socks5h_proxy_sends_socks5_handshake_and_rustls_client_hello() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        // 模拟最小 SOCKS5 代理，验证开启 `socks` feature 后 socks5h 走真实 SOCKS5 协议并紧接发出 rustls ClientHello
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel::<(Vec<u8>, Vec<u8>, Vec<u8>)>();
+        let srv = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            // 1. 读取 SOCKS5 认证方法协商：VER=5, NMETHODS, METHODS...
+            let mut greet = vec![0u8; 64];
+            let n1 = sock.read(&mut greet).await.unwrap_or(0);
+            greet.truncate(n1);
+            // 回复：无需认证 (0x05, 0x00)
+            let _ = sock.write_all(&[0x05, 0x00]).await;
+
+            // 2. 读取 SOCKS5 CONNECT 请求：VER=5, CMD=1, RSV=0, ATYP=3 (域名), LEN, HOST, PORT(443)
+            let mut req = vec![0u8; 256];
+            let n2 = sock.read(&mut req).await.unwrap_or(0);
+            req.truncate(n2);
+            // 回复：连接成功（绑定地址 0.0.0.0:0）
+            let _ = sock
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+
+            // 3. 读取客户端发出的 TLS ClientHello
+            let mut tls_buf = vec![0u8; 2048];
+            let n3 = tokio::time::timeout(Duration::from_secs(3), sock.read(&mut tls_buf))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or(0);
+            tls_buf.truncate(n3);
+            let _ = tx.send((greet, req, tls_buf));
+        });
+
+        let res = fetch_url_with_env(
+            FetchOptions {
+                url: "https://socks-probe.example/".into(),
+                fresh: true,
+                timeout_ms: Some(3_000),
+                proxy: Some(format!("socks5h://{proxy_addr}")),
+                ..Default::default()
+            },
+            &HashMap::new(),
+        )
+        .await;
+        assert_ne!(res.exit_code, 0);
+        let (greet, req, tls_bytes) = rx.await.expect("socks5 probe must receive handshake");
+        assert!(
+            greet.len() >= 3 && greet[0] == 0x05,
+            "expected SOCKS5 greeting [0x05, ...], got {:?}",
+            greet
+        );
+        assert!(
+            req.len() >= 7 && req[0] == 0x05 && req[1] == 0x01 && req[3] == 0x03,
+            "expected SOCKS5h domain CONNECT (ATYP=0x03), got {:?}",
+            req
+        );
+        assert!(
+            req.windows(b"socks-probe.example".len())
+                .any(|w| w == b"socks-probe.example"),
+            "SOCKS5h CONNECT missing target domain"
+        );
+        assert!(
+            tls_bytes.len() >= 5 && tls_bytes[0] == 0x16 && tls_bytes[1] == 0x03,
+            "expected TLS ClientHello after SOCKS5 CONNECT, got {} bytes",
+            tls_bytes.len()
+        );
+        assert!(
+            tls_bytes
+                .windows(b"socks-probe.example".len())
+                .any(|w| w == b"socks-probe.example"),
+            "TLS ClientHello over SOCKS5 missing expected SNI hostname"
+        );
+        srv.abort();
+    }
+
+    #[test]
+    fn max_chars_small_limit_does_not_over_snap_and_reports_limit() {
+        let sample = "# Example Domain\n\nThis domain is for use in documentation examples without needing permission.".to_string();
+        let cut = apply_max_chars(sample, 40);
+        // 第 17/18 字节处有换行，但距 40 太远（>20%），不应大砍回 16 字符
+        assert!(
+            cut.contains("truncated at 40 / "),
+            "small --max-chars should stay aligned to 40, got:\n{cut}"
+        );
+
+        let near_nl = "line one\nline two\nline three\nline four".to_string();
+        let snapped = apply_max_chars(near_nl, 18);
+        assert!(snapped.starts_with("line one\nline two"));
+        assert!(
+            snapped.contains("truncated at 17 / 38 chars (limit 18)"),
+            "snapped truncation should report both actual chars and limit, got:\n{snapped}"
+        );
+    }
+
+    #[test]
+    fn error_chain_includes_inner_causes() {
+        #[derive(Debug)]
+        struct Outer(std::io::Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "outer wrapper")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let err = Outer(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "tls peer closed connection",
+        ));
+        let msg = format_error_chain(&err);
+        assert!(msg.contains("outer wrapper"), "got: {msg}");
+        assert!(msg.contains("tls peer closed connection"), "got: {msg}");
     }
 }

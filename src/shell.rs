@@ -1316,12 +1316,13 @@ impl ShellCommand for FetchCommand {
                     "    --query, --q TERMS   BM25-ranked excerpt matching query terms\n",
                     "    --max-chars N        Truncate output to N characters\n",
                     "    --timeout MS         Request timeout in milliseconds\n",
-                    "    --proxy URL          Explicit HTTP/HTTPS proxy (overrides env/system proxy)\n",
+                    "    --proxy URL          Explicit HTTP/HTTPS/SOCKS5 proxy (overrides env/system proxy)\n",
                     "    --no-proxy           Bypass all environment and Windows system proxies\n",
                     "    -o, --output FILE    Save fetched content (or binary download) to FILE\n",
                     "    -h, --help           Print this help text\n\n",
                     "PROXY RESOLUTION ORDER:\n",
                     "    --no-proxy > --proxy > FASTSH_PROXY > HTTP_PROXY/HTTPS_PROXY/ALL_PROXY (inline or process env) > Windows system proxy\n",
+                    "    TLS uses user-space rustls (Mozilla webpki-roots); set FASTSH_CA_BUNDLE or SSL_CERT_FILE to trust extra PEM CAs.\n",
                 );
                 write_pipes_async(stdout, stderr, FETCH_HELP.as_bytes().to_vec(), Vec::new()).await;
                 return ExecuteResult::from_exit_code(0);
