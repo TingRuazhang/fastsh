@@ -4144,6 +4144,9 @@ fn search_cached_tree(
     };
     let bom_sniffing = encoding_mode.bom_sniffing();
     let errors = Mutex::new(Vec::<String>::new());
+    // 缓存树中的 `e.abs_path` 已经过 `canonicalize_clean` 展开（例如将 8.3 短路径
+    // `RUNNER~1` 展开为 `runneradmin`），这里仅对 `cwd` 做一次规范化即可确保相对路径稳定。
+    let display_base = canonicalize_clean(cwd).unwrap_or_else(|_| cwd.to_path_buf());
 
     std::thread::scope(|s| {
         for chunk in entries.chunks(chunk_sz) {
@@ -4151,6 +4154,7 @@ fn search_cached_tree(
             let shard_results_ref = &shard_results;
             let explicit_grep_enc_worker = explicit_grep_enc.clone();
             let errors = &errors;
+            let display_base_ref = &display_base;
             s.spawn(move || {
                 let mut local = Vec::new();
                 let bin_det = if text_mode {
@@ -4181,7 +4185,7 @@ fn search_cached_tree(
                     if !e.is_file {
                         continue;
                     }
-                    let display = format_path_display(cwd, &e.abs_path);
+                    let display = format_path_display(display_base_ref, &e.abs_path);
                     if !matches_type_and_glob(&e.abs_path, &display, types, types_not, globs) {
                         continue;
                     }
@@ -4271,7 +4275,7 @@ fn search_cached_tree(
                             if files_without_match {
                                 if count == 0 {
                                     found_any_ref.store(true, Ordering::Relaxed);
-                                    local.push((display, format!("{display_out}\n", display_out = format_path_display(cwd, &e.abs_path))));
+                                    local.push((display.clone(), format!("{display}\n")));
                                 }
                                 continue;
                             }
@@ -4506,11 +4510,13 @@ fn run_rg_counts(
             let chunk_sz = entries.len().div_ceil(workers);
             let total_acc = Mutex::new(vec![0usize; patterns.len()]);
             let n_pats = patterns.len();
+            let display_base = canonicalize_clean(cwd).unwrap_or_else(|_| cwd.to_path_buf());
             std::thread::scope(|s| {
                 for chunk in entries.chunks(chunk_sz) {
                     let count_line_ref = &count_line;
                     let total_acc_ref = &total_acc;
                     let errors = &errors;
+                    let display_base_ref = &display_base;
                     s.spawn(move || {
                         let mut local = vec![0usize; n_pats];
                         let mut seen = vec![false; n_pats];
@@ -4542,7 +4548,7 @@ fn run_rg_counts(
                             };
                             if let Err(err) = result {
                                 if let Ok(mut errors) = errors.lock() {
-                                    let display = format_path_display(cwd, &e.abs_path);
+                                    let display = format_path_display(display_base_ref, &e.abs_path);
                                     errors.push(format!("rg: {display}: {err}\n"));
                                 }
                             }
@@ -4763,20 +4769,18 @@ fn run_rg_files(
 ) -> Result<(i32, String, String), (i32, String)> {
     if !follow_links && roots.len() == 1 && roots[0].is_dir() {
         if let Some(tree) = workspace_cache::global().get_tree(&roots[0], hidden, no_ignore, max_depth) {
+            let display_base = canonicalize_clean(cwd).unwrap_or_else(|_| cwd.to_path_buf());
             let mut list: Vec<String> = tree
                 .entries
                 .iter()
-                .filter(|e| {
-                    e.is_file
-                        && matches_type_and_glob(
-                            &e.abs_path,
-                            &format_path_display(cwd, &e.abs_path),
-                            types,
-                            types_not,
-                            globs,
-                        )
+                .filter_map(|e| {
+                    if !e.is_file {
+                        return None;
+                    }
+                    let display = format_path_display(&display_base, &e.abs_path);
+                    matches_type_and_glob(&e.abs_path, &display, types, types_not, globs)
+                        .then_some(display)
                 })
-                .map(|e| format_path_display(cwd, &e.abs_path))
                 .collect();
             list.sort();
             emit_skipped_hint(stats, tree.skipped_ignored, "--hidden --no-ignore");
@@ -5368,11 +5372,12 @@ fn run_fd_sync(
     // Hot cache fast path when scanning a single watched directory
     if !follow_links && roots.len() == 1 && roots[0].is_dir() {
         if let Some(tree) = workspace_cache::global().get_tree(&roots[0], hidden, no_ignore, max_depth) {
+            let display_base = canonicalize_clean(cwd).unwrap_or_else(|_| cwd.to_path_buf());
             let mut list: Vec<String> = tree
                 .entries
                 .iter()
                 .filter_map(|e| {
-                    let rel = format_path_display(cwd, &e.abs_path);
+                    let rel = format_path_display(&display_base, &e.abs_path);
                     match_entry(&e.abs_path, &rel, &e.file_name, &e.ext_lower, e.is_file, e.is_dir, e.is_symlink)
                 })
                 .collect();
