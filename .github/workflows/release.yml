@@ -121,6 +121,7 @@ jobs:
 
             ### 本版本核心亮点
 
+            - 稳定性与中文控制台修复：自动解码 Windows 非 UTF-8 控制台代码页（CP936/GB18030，根治 `cmd`/`ver`/`ipconfig` 中文乱码）；修复非 DAG 批处理 `fail_fast` 并发竞态；CLI `batch --stdin` 支持完整 `id`/`after`/`after_any` DAG 并拒绝未知字段；修复管道场景下 `--root` 安全拦截被下游覆盖退出码的问题。
             - 同步上游 `v1.3.0`：内置 `fastsh ui` 原生多语言看板（含简体中文）、错误块优先日志压缩、`rg`/`fd` 大小写模式统一与 `Pi` 客户端支持。
             - 性能与上下文优化：简单命令跳过冗余管道/遍历提速、`run_batch` 支持按任务配置 `output` 模式（`full`/`summary`/`on_error`）、`Antigravity` 自动适配 `8.8 KB` 内联上限防 10 KB 落盘。
             - 中文与工程增强：`stats` 保留中文项目名并按宽字符对齐；`outline` 扩展支持 `Markdown`/`TOML`/`C#`/`PowerShell`/`YAML`/嵌入式 C；`fd` 支持多目录位置参数；`compact` 强化折叠 `CMake`/`GCC`/`Vite` 构建刷屏；支持 `FASTSH_CACHE_MB` 动态配置内存缓存；`install` 支持 `--agent`、`--soft-rules`、`--in-place` 及 `Codex CLI` `AGENTS.md` 规则管理。

@@ -76,6 +76,8 @@ AI 助手不再为每次调用重开 Windows 终端外壳，而是直接向一�
 
 在完整同步上游 `v1.3.0`（含多语言 Web 看板、错误块优先日志压缩、`CaseMode` 统一和 `Pi` 客户端支持）的基础上，本仓库新增了以下实用改进：
 
+- **Windows 非 UTF-8 控制台输出自动无损解码：** 自动识别本机 Windows OEM/ANSI 代码页（如中文系统 CP936 -> GB18030，可用 `FASTSH_CONSOLE_ENCODING` 覆写），对 `cmd`/`ver`/`ipconfig` 等原生控制台子进程输出与 `session` 按行容错转码为 UTF-8，彻底根治 `U+FFFD` 乱码；合法 UTF-8 与二进制流保持零拷贝。
+- **确定性 `fail_fast`、CLI `batch --stdin` DAG 与 `--root` 管道退出码保护：** 无 DAG 批处理开启 `fail_fast` 且未指定并发度时按序执行并立即截断后续命令；CLI `batch --stdin` 原生支持 `id`/`after`/`after_any` DAG 与 `--fail-fast`，并严格拒绝未知字段；管道中任一环节触发 `--root` 越界拒绝时强制保留非零退出码。
 - **简单命令快路径提速：** 针对常见简单内置命令跳过冗余的 Shell 管道与目录遍历，进一步压低单条与并发执行延迟。
 - **`run_batch` 成功任务输出控制：** `jobs` 对象新增 `output` 模式（`"full"` / `"summary"` / `"on_error"`），允许对中间步骤或成功任务仅返回摘要或静默输出（失败、超时与跳过任务仍保留完整诊断），下游任务仍可通过 `$FILE_<id>` 读取完整标准输出，大幅节省批处理字节预算。
 - **Antigravity 自适应 `8.8 KB` 输出上限：** MCP 握手识别出客户端为 `antigravity` 时，`run` 与 `session` 默认输出预算自动收紧为 `8,800` 字节，彻底避免超过 Antigravity `10 KB` 内联阈值触发宿主落盘；显式传入 `max_output_bytes` 或环境变量 `FASTSH_MAX_OUTPUT_BYTES` 始终优先。
