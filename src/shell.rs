@@ -278,12 +278,16 @@ impl ExecCtx {
             Some(r) => match check_path_within_root_access(r, &candidate, access) {
                 Ok(p) => Ok(p),
                 Err(err) => {
-                    if access == PathAccess::Read && !self.allowed_read_files.is_empty() {
+                    if access == PathAccess::Read {
                         if let Ok(canon) = canonicalize_clean(&candidate) {
-                            if self.allowed_read_files.iter().any(|allowed| {
-                                path_starts_with_ci(allowed, &canon)
-                                    && path_starts_with_ci(&canon, allowed)
-                            }) {
+                            let in_job_allowlist = !self.allowed_read_files.is_empty()
+                                && self.allowed_read_files.iter().any(|allowed| {
+                                    path_starts_with_ci(allowed, &canon)
+                                        && path_starts_with_ci(&canon, allowed)
+                                });
+                            // 放行本进程亲手创建的溢流 spill 文件（仅只读），解决 `--root` 下
+                            // 输出截断后无法用 `slice`/`rg`/`cat` 读回溢流文件的自相矛盾。
+                            if in_job_allowlist || output::is_registered_spill_file(&canon) {
                                 return Ok(canon);
                             }
                         }
@@ -1293,8 +1297,35 @@ impl ShellCommand for FetchCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
+            let env = context.state.env_vars().clone();
             let stdout = context.stdout;
             let mut stderr = context.stderr;
+
+            if args.iter().any(|a| a == "--help" || a == "-h") {
+                const FETCH_HELP: &str = concat!(
+                    "fastsh built-in fetch (smart web distiller with local cache & proxy support)\n\n",
+                    "USAGE:\n",
+                    "    fetch [OPTIONS] <URL>\n\n",
+                    "OPTIONS:\n",
+                    "    --raw                Keep raw HTML/body without markdown distillation\n",
+                    "    --fresh              Bypass local TTL cache and re-fetch\n",
+                    "    --links              Preserve hyperlinks in distilled markdown\n",
+                    "    --lines, -n A-B      Extract line range (or first N lines)\n",
+                    "    --find REGEX         Show sections matching regex with breadcrumb headers\n",
+                    "    --section HEADING    Show section matching heading query\n",
+                    "    --query, --q TERMS   BM25-ranked excerpt matching query terms\n",
+                    "    --max-chars N        Truncate output to N characters\n",
+                    "    --timeout MS         Request timeout in milliseconds\n",
+                    "    --proxy URL          Explicit HTTP/HTTPS proxy (overrides env/system proxy)\n",
+                    "    --no-proxy           Bypass all environment and Windows system proxies\n",
+                    "    -o, --output FILE    Save fetched content (or binary download) to FILE\n",
+                    "    -h, --help           Print this help text\n\n",
+                    "PROXY RESOLUTION ORDER:\n",
+                    "    --no-proxy > --proxy > FASTSH_PROXY > HTTP_PROXY/HTTPS_PROXY/ALL_PROXY (inline or process env) > Windows system proxy\n",
+                );
+                write_pipes_async(stdout, stderr, FETCH_HELP.as_bytes().to_vec(), Vec::new()).await;
+                return ExecuteResult::from_exit_code(0);
+            }
 
             let (is_piped, pipe_lines) = if let Some((_, piped, lines)) =
                 fetch_pipes.iter().find(|(ak, _, _)| *ak == args)
@@ -1316,7 +1347,7 @@ impl ShellCommand for FetchCommand {
             };
 
             let out_saved = opts.out_file.clone();
-            let res = web::fetch_url(opts).await;
+            let res = web::fetch_url_with_env(opts, &env).await;
             if let Some(p) = out_saved {
                 if res.exit_code == 0 {
                     workspace_cache::global().invalidate_file_mutation(&p, true);
@@ -1387,6 +1418,8 @@ fn parse_fetch_args(
     let mut query: Option<String> = None;
     let mut timeout_ms: Option<u64> = None;
     let mut out_file: Option<PathBuf> = None;
+    let mut proxy: Option<String> = None;
+    let mut no_proxy = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -1395,6 +1428,15 @@ fn parse_fetch_args(
             "--raw" => raw = true,
             "--fresh" => fresh = true,
             "--links" => keep_links = true,
+            "--no-proxy" => no_proxy = true,
+            "--proxy" => {
+                i += 1;
+                let v = args.get(i).ok_or("fetch: --proxy requires a URL")?;
+                proxy = Some(v.clone());
+            }
+            s if s.starts_with("--proxy=") => {
+                proxy = Some(s[8..].to_string());
+            }
             "--max-chars" => {
                 i += 1;
                 let v = args.get(i).ok_or("fetch: --max-chars requires a number")?;
@@ -1462,7 +1504,7 @@ fn parse_fetch_args(
         i += 1;
     }
 
-    let url = url.ok_or_else(|| "fetch: missing URL (usage: fetch <url> [--raw] [--fresh] [--links] [--lines A-B] [--find RE] [--section HD] [--query Q] [-o FILE])".to_string())?;
+    let url = url.ok_or_else(|| "fetch: missing URL (usage: fetch <url> [--raw] [--fresh] [--links] [--lines A-B] [--find RE] [--section HD] [--query Q] [--proxy URL] [--no-proxy] [-o FILE])".to_string())?;
     Ok(web::FetchOptions {
         url,
         raw,
@@ -1475,6 +1517,8 @@ fn parse_fetch_args(
         query,
         timeout_ms,
         out_file,
+        proxy,
+        no_proxy,
     })
 }
 
@@ -10625,6 +10669,85 @@ mod tests {
         assert_eq!(ls_help.exit_code, 0);
         assert!(ls_help.stdout.contains("fastsh built-in ls"));
 
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn root_fence_allows_reading_own_spill_file_but_blocks_writes_and_other_temp_files() {
+        let base = std::env::temp_dir().join(format!("fastsh-root-spill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let big_content: String = (1..=60)
+            .map(|i| format!("line-{i:02}: ALPHA_SPILL_MARKER_{i}\n"))
+            .collect();
+        fs::write(base.join("big.txt"), &big_content).unwrap();
+
+        // 在 %TEMP% 中放一个非 fastsh 登记的外部伪造文件，确保沙箱绝不放行
+        let forged = std::env::temp_dir().join(format!("fastsh-out-forged-{}.txt", std::process::id()));
+        fs::write(&forged, "FORGED_SECRET\n").unwrap();
+
+        // 通过 `save_overflow_file` 模拟超限输出落盘（与 `format_capped_run_measured` 相同路径）
+        let spill_path = output::save_overflow_file(&big_content).unwrap();
+        let spill_s = spill_path.to_string_lossy().replace('\\', "/");
+        let forged_s = forged.to_string_lossy().replace('\\', "/");
+        let cwd = base.to_string_lossy().to_string();
+
+        // 1. `--root` 下可以用 `slice` 与 `rg` 只读回查本进程生成的 spill 文件
+        let sliced = run_command_with_root(
+            &format!("slice \"{spill_s}:1-3\""),
+            Some(&cwd),
+            None,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sliced.exit_code, 0, "stderr: {}", sliced.stderr);
+        assert!(sliced.stdout.contains("ALPHA_SPILL_MARKER_1"), "{}", sliced.stdout);
+        assert!(sliced.stdout.contains("ALPHA_SPILL_MARKER_3"), "{}", sliced.stdout);
+
+        let searched = run_command_with_root(
+            &format!("rg ALPHA_SPILL_MARKER_42 \"{spill_s}\""),
+            Some(&cwd),
+            None,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(searched.exit_code, 0, "stderr: {}", searched.stderr);
+        assert!(searched.stdout.contains("ALPHA_SPILL_MARKER_42"), "{}", searched.stdout);
+
+        // 2. 仍严格拦截对 spill 文件的删除/写入，防止沙箱写逃逸
+        let rm_spill = run_command_with_root(
+            &format!("rm \"{spill_s}\""),
+            Some(&cwd),
+            None,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_ne!(rm_spill.exit_code, 0);
+        assert!(rm_spill.stderr.contains("[blocked by --root"), "{}", rm_spill.stderr);
+        assert!(spill_path.is_file());
+
+        // 3. 仍严格拦截读取 `%TEMP%` 内未由本进程登记的同名模式文件
+        let read_forged = run_command_with_root(
+            &format!("slice \"{forged_s}:1-2\""),
+            Some(&cwd),
+            None,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_ne!(read_forged.exit_code, 0);
+        assert!(
+            read_forged.stderr.contains("[blocked by --root"),
+            "{}",
+            read_forged.stderr
+        );
+
+        let _ = fs::remove_file(&spill_path);
+        let _ = fs::remove_file(&forged);
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
     }

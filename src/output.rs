@@ -1,5 +1,7 @@
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::digest::{self, JumpHint};
@@ -12,8 +14,44 @@ pub const DEFAULT_ANTIGRAVITY_RUN_MAX_OUTPUT_BYTES: usize = 8_800;
 pub const DEFAULT_BATCH_MAX_OUTPUT_BYTES: usize = 8_800;
 const MAX_CMD_HEADER_CHARS: usize = 72;
 const COMPACT_CMD_HEADER_CHARS: usize = 28;
+const MAX_REGISTERED_SPILL_FILES: usize = 128;
 
 static OVERFLOW_SEQ: AtomicU64 = AtomicU64::new(1);
+/// 记录当前 `fastsh` 进程亲手生成的超限溢流（spill）文件规范路径，
+/// 供 `--root` 沙箱模式安全放行只读回查（如 `slice` / `rg` / `cat`），
+/// 同时严格禁止写入、删除或读取 `%TEMP%` 内的任意其他文件。
+static REGISTERED_SPILL_FILES: OnceLock<Mutex<VecDeque<PathBuf>>> = OnceLock::new();
+
+fn spill_registry() -> &'static Mutex<VecDeque<PathBuf>> {
+    REGISTERED_SPILL_FILES.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn same_path_ci(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .replace('/', "\\")
+        .eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
+}
+
+/// 登记一个由当前 `fastsh` 进程创建的 spill 溢流文件，允许在 `--root` 沙箱下只读回查。
+pub(crate) fn register_spill_file(path: &Path) {
+    let canon = crate::shell::canonicalize_clean(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Ok(mut reg) = spill_registry().lock() {
+        if !reg.iter().any(|existing| same_path_ci(existing, &canon)) {
+            if reg.len() >= MAX_REGISTERED_SPILL_FILES {
+                reg.pop_front();
+            }
+            reg.push_back(canon);
+        }
+    }
+}
+
+/// 检查给定规范路径是否属于当前 `fastsh` 进程亲手登记的 spill 溢流文件。
+pub(crate) fn is_registered_spill_file(canon_path: &Path) -> bool {
+    let Ok(reg) = spill_registry().lock() else {
+        return false;
+    };
+    reg.iter().any(|allowed| same_path_ci(allowed, canon_path))
+}
 
 pub fn configured_max_output_bytes(default_bytes: usize) -> usize {
     std::env::var("FASTSH_MAX_OUTPUT_BYTES")
@@ -54,6 +92,7 @@ pub fn save_overflow_file(text: &str) -> Result<PathBuf, std::io::Error> {
     let seq = OVERFLOW_SEQ.fetch_add(1, Ordering::Relaxed);
     let save_path = std::env::temp_dir().join(format!("fastsh-out-{ms}-{seq}.txt"));
     std::fs::write(&save_path, text.as_bytes())?;
+    register_spill_file(&save_path);
     Ok(save_path)
 }
 

@@ -13,7 +13,7 @@ use htmd::node::Node;
 use htmd::element_handler::{ElementHandler, HandlerResult, Handlers};
 use htmd::{Element, HtmlToMarkdown};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ETAG, IF_NONE_MATCH, LOCATION};
-use reqwest::{Client, Method, StatusCode, Url};
+use reqwest::{Client, Method, NoProxy, Proxy, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -29,6 +29,399 @@ const CACHE_TTL_SECS: u64 = 3600;
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 3_000;
 const DEFAULT_TOTAL_TIMEOUT_MS: u64 = 8_000;
 const MAX_MEM_CACHE_ENTRIES: usize = 64;
+const MAX_CLIENT_POOL_ENTRIES: usize = 8;
+const DEFAULT_LOCAL_NO_PROXY: &str = "localhost,127.0.0.1,::1";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+struct ProxySpec {
+    no_proxy_forced: bool,
+    explicit_proxy: Option<String>,
+    http_proxy: Option<String>,
+    https_proxy: Option<String>,
+    all_proxy: Option<String>,
+    no_proxy: Option<String>,
+}
+
+impl ProxySpec {
+    fn has_active_proxy(&self) -> bool {
+        !self.no_proxy_forced
+            && (self.explicit_proxy.is_some()
+                || self.http_proxy.is_some()
+                || self.https_proxy.is_some()
+                || self.all_proxy.is_some())
+    }
+
+    fn summary_for_error(&self) -> Option<String> {
+        if self.no_proxy_forced {
+            return None;
+        }
+        self.explicit_proxy
+            .as_deref()
+            .or(self.https_proxy.as_deref())
+            .or(self.http_proxy.as_deref())
+            .or(self.all_proxy.as_deref())
+            .map(redact_proxy_url)
+    }
+}
+
+fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.contains("://") {
+        Some(t.to_string())
+    } else {
+        Some(format!("http://{t}"))
+    }
+}
+
+/// 在报错日志中隐藏代理 URL 可能携带的用户名口令，避免凭据泄露。
+fn redact_proxy_url(raw: &str) -> String {
+    if let Ok(mut u) = Url::parse(raw) {
+        if !u.username().is_empty() || u.password().is_some() {
+            let _ = u.set_username("***");
+            let _ = u.set_password(None);
+            return u.to_string();
+        }
+    }
+    raw.to_string()
+}
+
+fn lookup_env_value(env: Option<&HashMap<OsString, OsString>>, keys: &[&str]) -> Option<String> {
+    if let Some(map) = env {
+        for wanted in keys {
+            if let Some((_, v)) = map
+                .iter()
+                .find(|(k, _)| k.to_str().is_some_and(|s| s.eq_ignore_ascii_case(wanted)))
+            {
+                let s = v.to_string_lossy().trim().to_string();
+                return Some(s);
+            }
+        }
+    }
+    for wanted in keys {
+        if let Ok(v) = std::env::var(wanted) {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
+}
+
+fn lookup_nonempty_env(env: Option<&HashMap<OsString, OsString>>, keys: &[&str]) -> Option<String> {
+    lookup_env_value(env, keys).filter(|v| !v.is_empty())
+}
+
+/// 将 Windows 注册表分号分隔的 `ProxyOverride` 转为 `reqwest::NoProxy` 规则。
+fn normalize_win_proxy_override(raw: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for item in raw.split([';', ',']) {
+        let t = item.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.eq_ignore_ascii_case("<local>") {
+            parts.push(DEFAULT_LOCAL_NO_PROXY.to_string());
+        } else if let Some(rest) = t.strip_prefix("*.") {
+            parts.push(format!(".{rest}"));
+        } else if let Some(rest) = t.strip_prefix('*') {
+            if !rest.is_empty() {
+                parts.push(rest.to_string());
+            }
+        } else {
+            parts.push(t.to_string());
+        }
+    }
+    parts.push(DEFAULT_LOCAL_NO_PROXY.to_string());
+    parts.join(",")
+}
+
+/// 解析 Windows 注册表 `ProxyServer`（支持单地址 `127.0.0.1:7897` 与分协议 `http=...;https=...`）。
+fn parse_win_proxy_server(raw: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let t = raw.trim();
+    if t.is_empty() {
+        return (None, None, None);
+    }
+    if t.contains('=') {
+        let mut http = None;
+        let mut https = None;
+        for seg in t.split(';') {
+            if let Some((proto, addr)) = seg.trim().split_once('=') {
+                match proto.trim().to_ascii_lowercase().as_str() {
+                    "http" => http = normalize_proxy_url(addr),
+                    "https" => https = normalize_proxy_url(addr),
+                    _ => {}
+                }
+            }
+        }
+        (http, https, None)
+    } else {
+        (None, None, normalize_proxy_url(t))
+    }
+}
+
+#[cfg(windows)]
+fn read_windows_system_proxy() -> (Option<String>, Option<String>) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    type Hkey = *mut core::ffi::c_void;
+    const HKEY_CURRENT_USER: Hkey = 0x8000_0001usize as Hkey;
+    const KEY_READ: u32 = 0x0002_0019;
+    const REG_DWORD: u32 = 4;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            h_key: Hkey,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut Hkey,
+        ) -> i32;
+        fn RegQueryValueExW(
+            h_key: Hkey,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(h_key: Hkey) -> i32;
+    }
+
+    let to_wide = |s: &str| -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    };
+
+    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let mut hkey: Hkey = std::ptr::null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) } != 0
+        || hkey.is_null()
+    {
+        return (None, None);
+    }
+
+    let enable_name = to_wide("ProxyEnable");
+    let mut val_type: u32 = 0;
+    let mut enable_val: u32 = 0;
+    let mut data_len: u32 = std::mem::size_of::<u32>() as u32;
+    let enabled = unsafe {
+        RegQueryValueExW(
+            hkey,
+            enable_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut val_type,
+            (&mut enable_val as *mut u32) as *mut u8,
+            &mut data_len,
+        )
+    } == 0
+        && val_type == REG_DWORD
+        && enable_val != 0;
+
+    if !enabled {
+        unsafe { RegCloseKey(hkey) };
+        return (None, None);
+    }
+
+    let query_sz = |name: &str| -> Option<String> {
+        let wname = to_wide(name);
+        let mut t: u32 = 0;
+        let mut bytes_needed: u32 = 0;
+        let st = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wname.as_ptr(),
+                std::ptr::null_mut(),
+                &mut t,
+                std::ptr::null_mut(),
+                &mut bytes_needed,
+            )
+        };
+        if st != 0
+            || (t != REG_SZ && t != REG_EXPAND_SZ)
+            || bytes_needed == 0
+            || bytes_needed > 64 * 1024
+        {
+            return None;
+        }
+        let mut buf = vec![0u8; bytes_needed as usize];
+        let mut len = bytes_needed;
+        if unsafe {
+            RegQueryValueExW(
+                hkey,
+                wname.as_ptr(),
+                std::ptr::null_mut(),
+                &mut t,
+                buf.as_mut_ptr(),
+                &mut len,
+            )
+        } != 0
+        {
+            return None;
+        }
+        let usable = (len as usize).min(buf.len());
+        let u16s: Vec<u16> = buf[..usable]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let trimmed_len = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+        let s = String::from_utf16_lossy(&u16s[..trimmed_len])
+            .trim()
+            .to_string();
+        if s.is_empty() { None } else { Some(s) }
+    };
+
+    let server = query_sz("ProxyServer");
+    let override_str = query_sz("ProxyOverride");
+    unsafe { RegCloseKey(hkey) };
+    (server, override_str)
+}
+
+#[cfg(not(windows))]
+fn read_windows_system_proxy() -> (Option<String>, Option<String>) {
+    (None, None)
+}
+
+/// 按确定优先级解析当前请求生效的代理配置：
+/// `--no-proxy` > `--proxy` > `FASTSH_PROXY` > `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`
+/// （同时兼容行内 shell 变量与进程环境变量）> Windows 注册表实时系统代理。
+fn resolve_proxy_spec(
+    cli_proxy: Option<&str>,
+    no_proxy_forced: bool,
+    env: Option<&HashMap<OsString, OsString>>,
+) -> ProxySpec {
+    if no_proxy_forced {
+        return ProxySpec {
+            no_proxy_forced: true,
+            ..Default::default()
+        };
+    }
+    let no_proxy_env = lookup_nonempty_env(env, &["NO_PROXY", "no_proxy"]);
+
+    if let Some(p) = cli_proxy.and_then(normalize_proxy_url) {
+        return ProxySpec {
+            no_proxy_forced: false,
+            explicit_proxy: Some(p),
+            no_proxy: no_proxy_env.or_else(|| Some(DEFAULT_LOCAL_NO_PROXY.to_string())),
+            ..Default::default()
+        };
+    }
+
+    if let Some(p) =
+        lookup_nonempty_env(env, &["FASTSH_PROXY", "fastsh_proxy"]).and_then(|v| normalize_proxy_url(&v))
+    {
+        return ProxySpec {
+            no_proxy_forced: false,
+            explicit_proxy: Some(p),
+            no_proxy: no_proxy_env.or_else(|| Some(DEFAULT_LOCAL_NO_PROXY.to_string())),
+            ..Default::default()
+        };
+    }
+
+    let http_proxy =
+        lookup_nonempty_env(env, &["HTTP_PROXY", "http_proxy"]).and_then(|v| normalize_proxy_url(&v));
+    let https_proxy =
+        lookup_nonempty_env(env, &["HTTPS_PROXY", "https_proxy"]).and_then(|v| normalize_proxy_url(&v));
+    let all_proxy =
+        lookup_nonempty_env(env, &["ALL_PROXY", "all_proxy"]).and_then(|v| normalize_proxy_url(&v));
+
+    if http_proxy.is_some() || https_proxy.is_some() || all_proxy.is_some() {
+        return ProxySpec {
+            no_proxy_forced: false,
+            explicit_proxy: None,
+            http_proxy,
+            https_proxy,
+            all_proxy,
+            no_proxy: no_proxy_env.or_else(|| Some(DEFAULT_LOCAL_NO_PROXY.to_string())),
+        };
+    }
+
+    let (win_server, win_override) = read_windows_system_proxy();
+    if let Some(srv) = win_server {
+        let (http, https, all) = parse_win_proxy_server(&srv);
+        if http.is_some() || https.is_some() || all.is_some() {
+            let np = match (no_proxy_env, win_override) {
+                (Some(e), _) => Some(e),
+                (None, Some(ov)) => Some(normalize_win_proxy_override(&ov)),
+                (None, None) => Some(DEFAULT_LOCAL_NO_PROXY.to_string()),
+            };
+            return ProxySpec {
+                no_proxy_forced: false,
+                explicit_proxy: None,
+                http_proxy: http,
+                https_proxy: https,
+                all_proxy: all,
+                no_proxy: np,
+            };
+        }
+    }
+
+    ProxySpec::default()
+}
+
+fn build_http_client(spec: &ProxySpec) -> Result<Client, String> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static(
+            "text/markdown, text/plain;q=0.9, text/html;q=0.8, application/json;q=0.7, */*;q=0.5",
+        ),
+    );
+    // 先禁用 reqwest 静态启动期代理快照，改由 ProxySpec 显式挂载实时生效的代理配置
+    let mut builder = Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS))
+        .timeout(Duration::from_millis(DEFAULT_TOTAL_TIMEOUT_MS))
+        .http2_adaptive_window(true)
+        .pool_max_idle_per_host(16)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!(
+            "fastsh/",
+            env!("CARGO_PKG_VERSION"),
+            " (Windows NT 10.0; Win64; x64)"
+        ))
+        .default_headers(headers);
+
+    if !spec.no_proxy_forced {
+        let no_proxy_opt = spec.no_proxy.as_deref().and_then(NoProxy::from_string);
+        let attach_no_proxy = |p: Proxy| -> Proxy {
+            match &no_proxy_opt {
+                Some(np) => p.no_proxy(Some(np.clone())),
+                None => p,
+            }
+        };
+        if let Some(ref p) = spec.explicit_proxy {
+            let proxy = Proxy::all(p)
+                .map_err(|e| format!("invalid proxy '{}': {e}", redact_proxy_url(p)))?;
+            builder = builder.proxy(attach_no_proxy(proxy));
+        } else {
+            if let Some(ref p) = spec.http_proxy {
+                let proxy = Proxy::http(p)
+                    .map_err(|e| format!("invalid HTTP_PROXY '{}': {e}", redact_proxy_url(p)))?;
+                builder = builder.proxy(attach_no_proxy(proxy));
+            }
+            if let Some(ref p) = spec.https_proxy {
+                let proxy = Proxy::https(p)
+                    .map_err(|e| format!("invalid HTTPS_PROXY '{}': {e}", redact_proxy_url(p)))?;
+                builder = builder.proxy(attach_no_proxy(proxy));
+            }
+            if let Some(ref p) = spec.all_proxy {
+                let proxy = Proxy::all(p)
+                    .map_err(|e| format!("invalid ALL_PROXY '{}': {e}", redact_proxy_url(p)))?;
+                builder = builder.proxy(attach_no_proxy(proxy));
+            }
+        }
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))
+}
 
 #[derive(Clone)]
 struct MemCacheEntry {
@@ -43,9 +436,27 @@ struct MemCacheEntry {
 }
 
 struct WebRuntime {
-    client: Client,
+    clients: Mutex<HashMap<ProxySpec, Client>>,
     cache_dir: PathBuf,
     mem_cache: Mutex<HashMap<String, MemCacheEntry>>,
+}
+
+impl WebRuntime {
+    fn client_for(&self, spec: &ProxySpec) -> Result<Client, String> {
+        if let Ok(guard) = self.clients.lock() {
+            if let Some(existing) = guard.get(spec) {
+                return Ok(existing.clone());
+            }
+        }
+        let built = build_http_client(spec)?;
+        if let Ok(mut guard) = self.clients.lock() {
+            if guard.len() >= MAX_CLIENT_POOL_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(spec.clone(), built.clone());
+        }
+        Ok(built)
+    }
 }
 
 static WEB_RUNTIME: OnceLock<Result<WebRuntime, String>> = OnceLock::new();
@@ -55,27 +466,9 @@ static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 fn web_runtime() -> Result<&'static WebRuntime, String> {
     WEB_RUNTIME
         .get_or_init(|| {
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                ACCEPT,
-                HeaderValue::from_static(
-                    "text/markdown, text/plain;q=0.9, text/html;q=0.8, application/json;q=0.7, */*;q=0.5",
-                ),
-            );
-            let client = Client::builder()
-                .connect_timeout(Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS))
-                .timeout(Duration::from_millis(DEFAULT_TOTAL_TIMEOUT_MS))
-                .http2_adaptive_window(true)
-                .pool_max_idle_per_host(16)
-                .redirect(reqwest::redirect::Policy::none())
-                .user_agent(concat!("fastsh/", env!("CARGO_PKG_VERSION"), " (Windows NT 10.0; Win64; x64)"))
-                .default_headers(headers)
-                .build()
-                .map_err(|e| format!("failed to build HTTP client: {e}"))?;
-
             let cache_dir = default_cache_dir();
             Ok(WebRuntime {
-                client,
+                clients: Mutex::new(HashMap::new()),
                 cache_dir,
                 mem_cache: Mutex::new(HashMap::new()),
             })
@@ -366,7 +759,7 @@ fn write_cache(
     body_path
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FetchOptions {
     pub url: String,
     pub raw: bool,
@@ -379,6 +772,8 @@ pub struct FetchOptions {
     pub query: Option<String>,
     pub timeout_ms: Option<u64>,
     pub out_file: Option<PathBuf>,
+    pub proxy: Option<String>,
+    pub no_proxy: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -433,7 +828,21 @@ fn is_disallowed_hostname(host: &str) -> bool {
         || low == "metadata"
 }
 
+#[cfg(test)]
 pub(crate) async fn validate_url_ssrf(url_str: &str, allow_local: bool) -> Result<Url, String> {
+    validate_url_ssrf_with_proxy(url_str, allow_local, false).await
+}
+
+/// 校验目标 URL 是否触发 SSRF 防护。
+///
+/// 无论是否启用代理，始终严格拦截字面量回环/私网主机名与私网 IP；
+/// 当启用了显式出网代理时（DNS 由代理端完成），跳过本地 `lookup_host` 校验，
+/// 防止企业无直连 DNS 或 Clash Fake-IP（`198.18.0.0/15`）误杀合法公网请求。
+async fn validate_url_ssrf_with_proxy(
+    url_str: &str,
+    allow_local: bool,
+    via_proxy: bool,
+) -> Result<Url, String> {
     let parsed = Url::parse(url_str)
         .map_err(|_| format!("fetch: invalid URL '{url_str}' (expected http:// or https://)"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -460,6 +869,9 @@ pub(crate) async fn validate_url_ssrf(url_str: &str, allow_local: bool) -> Resul
                 "[blocked by SSRF guard: private/loopback IP '{ip}' is not allowed]"
             ));
         }
+        return Ok(parsed);
+    }
+    if via_proxy {
         return Ok(parsed);
     }
     let port = parsed.port_or_known_default().unwrap_or(80);
@@ -527,14 +939,24 @@ fn arxiv_pdf_hint(url: &Url, mime: &str) -> String {
     String::new()
 }
 
+#[allow(dead_code)]
 pub async fn fetch_url(opts: FetchOptions) -> FetchResult {
-    fetch_url_internal(opts, true, true).await
+    fetch_url_internal(opts, true, true, None).await
+}
+
+/// 携带当前 shell 环境变量执行 `fetch`，支持行内 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`FASTSH_PROXY` 与 `--proxy`。
+pub async fn fetch_url_with_env(
+    opts: FetchOptions,
+    env: &HashMap<OsString, OsString>,
+) -> FetchResult {
+    fetch_url_internal(opts, true, true, Some(env)).await
 }
 
 async fn fetch_url_internal(
     opts: FetchOptions,
     allow_local_initial: bool,
     allow_long_url_in_hints: bool,
+    env: Option<&HashMap<OsString, OsString>>,
 ) -> FetchResult {
     let start = Instant::now();
     let rt = match web_runtime() {
@@ -551,9 +973,16 @@ async fn fetch_url_internal(
         );
     }
 
-    if let Err(msg) = validate_url_ssrf(&opts.url, allow_local_initial).await {
+    let proxy_spec = resolve_proxy_spec(opts.proxy.as_deref(), opts.no_proxy, env);
+    let via_proxy = proxy_spec.has_active_proxy();
+    if let Err(msg) = validate_url_ssrf_with_proxy(&opts.url, allow_local_initial, via_proxy).await {
         return fail_fetch(start, msg, 2, "web · blocked");
     }
+
+    let client = match rt.client_for(&proxy_spec) {
+        Ok(c) => c,
+        Err(e) => return fail_fetch(start, format!("fetch: {e}"), 2, "web · proxy error"),
+    };
 
     // Fast path: in-memory + local TTL disk cache (< 1 ms)
     let mut expired_cached: Option<CachedRecord> = None;
@@ -620,7 +1049,7 @@ async fn fetch_url_internal(
                 "web · timed out",
             );
         }
-        let mut req = rt.client.request(Method::GET, cur_url.clone()).timeout(rem);
+        let mut req = client.request(Method::GET, cur_url.clone()).timeout(rem);
         if opts.raw {
             req = req.header(ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8");
         }
@@ -634,12 +1063,16 @@ async fn fetch_url_internal(
         let r = match req.send().await {
             Ok(r) => r,
             Err(e) => {
+                let proxy_note = proxy_spec
+                    .summary_for_error()
+                    .map(|p| format!(" (via proxy {p})"))
+                    .unwrap_or_default();
                 let reason = if e.is_timeout() {
-                    format!("timed out after {}ms", timeout.as_millis())
+                    format!("timed out after {}ms{proxy_note}", timeout.as_millis())
                 } else if e.is_connect() {
-                    format!("connection failed: {e}")
+                    format!("connection failed{proxy_note}: {e}")
                 } else {
-                    e.to_string()
+                    format!("{e}{proxy_note}")
                 };
                 return fail_fetch(
                     start,
@@ -675,7 +1108,9 @@ async fn fetch_url_internal(
             };
             let same_origin = next_url.origin() == initial_url.origin();
             if !(allow_local_initial && same_origin) {
-                if let Err(msg) = validate_url_ssrf(next_url.as_str(), false).await {
+                if let Err(msg) =
+                    validate_url_ssrf_with_proxy(next_url.as_str(), false, via_proxy).await
+                {
                     return fail_fetch(start, msg, 2, "web · blocked");
                 }
             }
@@ -2082,8 +2517,23 @@ pub async fn run_websearch_with_env(
 
     let limit = opts.limit.clamp(1, 20);
     let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(DEFAULT_TOTAL_TIMEOUT_MS).max(200));
+    let proxy_spec = resolve_proxy_spec(None, false, Some(env));
+    let client = match rt.client_for(&proxy_spec) {
+        Ok(c) => c,
+        Err(e) => {
+            return SearchOutcome {
+                stdout: String::new(),
+                stderr: format!("websearch: {e}\n"),
+                exit_code: 2,
+                web_tag: "web · proxy error".to_string(),
+                original_bytes: 0,
+                fetched_pages: 0,
+                cached_hits: 0,
+            };
+        }
+    };
 
-    let hits = match query_provider(rt, &provider, &opts.query, limit, timeout).await {
+    let hits = match query_provider(&client, &provider, &opts.query, limit, timeout).await {
         Ok(h) => h,
         Err(e) => {
             return SearchOutcome {
@@ -2144,9 +2594,12 @@ pub async fn run_websearch_with_env(
                 query: Some(opts.query.clone()),
                 timeout_ms: opts.timeout_ms,
                 out_file: None,
+                proxy: None,
+                no_proxy: false,
             },
             false,
             false,
+            Some(env),
         )
     });
     let fetched = join_all(futs).await;
@@ -2200,15 +2653,14 @@ pub async fn run_websearch_with_env(
 }
 
 async fn query_provider(
-    rt: &WebRuntime,
+    client: &Client,
     provider: &SearchProvider,
     query: &str,
     limit: usize,
     timeout: Duration,
 ) -> Result<Vec<SearchHit>, String> {
     let resp = match provider {
-        SearchProvider::Brave(key) => rt
-            .client
+        SearchProvider::Brave(key) => client
             .get("https://api.search.brave.com/res/v1/web/search")
             .query(&[("q", query), ("count", &limit.to_string())])
             .header("X-Subscription-Token", key)
@@ -2217,8 +2669,7 @@ async fn query_provider(
             .send()
             .await
             .map_err(|e| e.to_string())?,
-        SearchProvider::Tavily(key) => rt
-            .client
+        SearchProvider::Tavily(key) => client
             .post("https://api.tavily.com/search")
             .json(&serde_json::json!({
                 "api_key": key,
@@ -2230,8 +2681,7 @@ async fn query_provider(
             .send()
             .await
             .map_err(|e| e.to_string())?,
-        SearchProvider::Exa(key) => rt
-            .client
+        SearchProvider::Exa(key) => client
             .post("https://api.exa.ai/search")
             .header("x-api-key", key)
             .json(&serde_json::json!({
@@ -2245,7 +2695,7 @@ async fn query_provider(
             .map_err(|e| e.to_string())?,
         SearchProvider::Searxng(base) => {
             let url = format!("{}/search", base.trim_end_matches('/'));
-            rt.client
+            client
                 .get(url)
                 .query(&[("q", query), ("format", "json")])
                 .header(ACCEPT, "application/json")
@@ -2408,6 +2858,8 @@ mod tests {
             query: None,
             timeout_ms: None,
             out_file: None,
+            proxy: None,
+            no_proxy: false,
         };
         let stripped = strip_relative_doc_links(sample);
         assert!(stripped.contains("Uses Mutex and [Rust](https://www.rust-lang.org)."));
@@ -2586,7 +3038,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let rt = WebRuntime {
-            client: Client::new(),
+            clients: Mutex::new(HashMap::new()),
             cache_dir: tmp.clone(),
             mem_cache: Mutex::new(HashMap::new()),
         };
@@ -2755,6 +3207,8 @@ mod tests {
             query: None,
             timeout_ms: Some(5_000),
             out_file: None,
+            proxy: None,
+            no_proxy: false,
         })
         .await;
         assert_eq!(res_304.exit_code, 0, "stderr: {}", res_304.stderr);
@@ -2780,6 +3234,8 @@ mod tests {
             query: None,
             timeout_ms: Some(5_000),
             out_file: Some(bin_out.clone()),
+            proxy: None,
+            no_proxy: false,
         })
         .await;
         assert_ne!(res_bin.exit_code, 0);
@@ -2794,5 +3250,112 @@ mod tests {
         let _ = fs::remove_file(&cached_txt);
         let _ = fs::remove_file(&meta_path);
         let _ = fs::remove_dir_all(&bin_dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_honors_inline_http_proxy_fastsh_proxy_and_cli_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 启动本地最小 HTTP 正向代理，验证请求确实经过代理并正确传递目标 URL
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy_srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = vec![0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let first_line = String::from_utf8_lossy(&req_buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let body = format!("# Proxied OK\n\nReceived: {first_line}\n");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let proxy_url = format!("http://{proxy_addr}");
+
+        // 1. 行内 HTTP_PROXY 生效（即便进程启动环境未设置代理）
+        let mut env1 = HashMap::new();
+        env1.insert(OsString::from("HTTP_PROXY"), OsString::from(&proxy_url));
+        let r1 = fetch_url_with_env(
+            FetchOptions {
+                url: "http://proxy-check.example/one".into(),
+                fresh: true,
+                timeout_ms: Some(4_000),
+                ..Default::default()
+            },
+            &env1,
+        )
+        .await;
+        assert_eq!(r1.exit_code, 0, "r1 stderr={}", r1.stderr);
+        assert!(r1.stdout.contains("Proxied OK"), "r1 stdout={}", r1.stdout);
+        assert!(
+            r1.stdout.contains("http://proxy-check.example/one"),
+            "r1 stdout={}",
+            r1.stdout
+        );
+
+        // 2. FASTSH_PROXY（允许省略 http:// 前缀）优先于无效 HTTP_PROXY
+        let mut env2 = HashMap::new();
+        env2.insert(OsString::from("HTTP_PROXY"), OsString::from("http://127.0.0.1:1"));
+        env2.insert(OsString::from("FASTSH_PROXY"), OsString::from(proxy_addr.to_string()));
+        let r2 = fetch_url_with_env(
+            FetchOptions {
+                url: "http://proxy-check.example/two".into(),
+                fresh: true,
+                timeout_ms: Some(4_000),
+                ..Default::default()
+            },
+            &env2,
+        )
+        .await;
+        assert_eq!(r2.exit_code, 0, "r2 stderr={}", r2.stderr);
+        assert!(r2.stdout.contains("http://proxy-check.example/two"), "r2 stdout={}", r2.stdout);
+
+        // 3. 命令行 `--proxy` 最高优先级
+        let r3 = fetch_url_with_env(
+            FetchOptions {
+                url: "http://proxy-check.example/three".into(),
+                fresh: true,
+                timeout_ms: Some(4_000),
+                proxy: Some(proxy_url.clone()),
+                ..Default::default()
+            },
+            &HashMap::new(),
+        )
+        .await;
+        assert_eq!(r3.exit_code, 0, "r3 stderr={}", r3.stderr);
+        assert!(r3.stdout.contains("http://proxy-check.example/three"), "r3 stdout={}", r3.stdout);
+
+        // 4. 代理模式下仍严格拦截字面量私网 IP/主机名，同时脱敏代理口令
+        assert!(validate_url_ssrf_with_proxy("http://169.254.169.254/latest", false, true)
+            .await
+            .is_err());
+        assert!(validate_url_ssrf_with_proxy("http://localhost:8080/admin", false, true)
+            .await
+            .is_err());
+        assert_eq!(
+            redact_proxy_url("http://alice:secret123@127.0.0.1:7897"),
+            "http://***@127.0.0.1:7897/"
+        );
+
+        // 5. Windows ProxyServer 分协议解析与 ProxyOverride 归一化
+        let (h, hs, all) = parse_win_proxy_server("http=127.0.0.1:7897;https=127.0.0.1:7898");
+        assert_eq!(h.as_deref(), Some("http://127.0.0.1:7897"));
+        assert_eq!(hs.as_deref(), Some("http://127.0.0.1:7898"));
+        assert_eq!(all, None);
+        let ov = normalize_win_proxy_override("*.corp.local;<local>;*example.org");
+        assert!(ov.contains(".corp.local") && ov.contains("127.0.0.1") && ov.contains("example.org"));
+
+        proxy_srv.abort();
     }
 }
