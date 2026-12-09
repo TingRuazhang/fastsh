@@ -869,6 +869,9 @@ pub fn build_batch_event(
                     slowest_op = job_ops.first().cloned().or(slowest_op);
                 }
             }
+            // An unstarted job has no failure signature or execution failure to
+            // report. It still contributes to the total number of requested jobs.
+            Err(reason) if crate::shell::is_skipped_job(reason) => {}
             Err(_) => {
                 failed += 1;
                 if first_fail_sig_src.is_none() {

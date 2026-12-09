@@ -186,12 +186,19 @@ pub struct BatchOutput {
     pub total_elapsed_ms: u128,
 }
 
+/// The scheduler returns this prefix only for jobs that never started. Keep
+/// those separate from real execution errors in CLI, MCP and metrics.
+pub(crate) fn is_skipped_job(reason: &str) -> bool {
+    reason.starts_with("skipped:")
+}
+
 impl BatchOutput {
     pub fn format_output(&self, cmds: &[BatchJob]) -> String {
         let mut out = String::new();
         let mut builtin_count = 0usize;
         let mut external_count = 0usize;
         let mut error_count = 0usize;
+        let mut skipped_count = 0usize;
 
         for (i, (job, res)) in cmds.iter().zip(self.results.iter()).enumerate() {
             if i > 0 {
@@ -211,7 +218,11 @@ impl BatchOutput {
                     out.push_str(&run.format_output());
                 }
                 Err(err) => {
-                    error_count += 1;
+                    if is_skipped_job(err) {
+                        skipped_count += 1;
+                    } else {
+                        error_count += 1;
+                    }
                     out.push_str(&format!("error: {err}\n[0ms · error]"));
                 }
             }
@@ -231,6 +242,9 @@ impl BatchOutput {
         }
         if error_count > 0 {
             footer_parts.push(format!("{error_count} failed"));
+        }
+        if skipped_count > 0 {
+            footer_parts.push(format!("{skipped_count} skipped"));
         }
         out.push_str(&format!("\n\n[{}]", footer_parts.join(" · ")));
         out
@@ -2123,21 +2137,16 @@ pub async fn run_batch_with_opts(
         .map(|n| n.get())
         .unwrap_or(8)
         .min(32);
+    let has_dependencies = jobs.iter().any(|j| !j.after.is_empty() || !j.after_any.is_empty());
+    let has_ids = jobs.iter().any(|j| j.id.is_some());
+
+    // An ID is a label, not a dependency. Unless concurrency is explicitly
+    // requested, independent jobs must stop in input order on the first failure.
+    // Named jobs still go through DAG validation to catch invalid or duplicate IDs.
+    let default_conc = if fail_fast && !has_dependencies { 1 } else { default_conc };
     let conc = max_concurrency.unwrap_or(default_conc).clamp(1, 32);
 
-    let has_dag = jobs
-        .iter()
-        .any(|j| !j.after.is_empty() || !j.after_any.is_empty() || j.id.is_some());
-
-    // 无 DAG 的普通批处理在显式开启 `fail_fast` 且未指定并发度时，按输入顺序串行执行，
-    // 确保前序命令失败后立即确定性地跳过后续命令，避免默认多核并发下同时起跑导致 `fail_fast` 失效。
-    let conc = if !has_dag && fail_fast && max_concurrency.is_none() {
-        1
-    } else {
-        conc
-    };
-
-    if !has_dag && !fail_fast {
+    if !has_dependencies && !has_ids && !fail_fast {
         let sem = Arc::new(tokio::sync::Semaphore::new(conc));
         let futs = jobs.into_iter().map(|job| {
             let sem = sem.clone();
@@ -2515,6 +2524,37 @@ fn trim_crlf_bytes(mut s: &[u8]) -> &[u8] {
     s
 }
 
+impl SearchSink<'_> {
+    /// Print the selected span(s) with the separator appropriate to the original line.
+    /// In inverted searches the regex matches are in the context, while selected lines
+    /// have no match spans. Reuse the same prefix rules for files, stdin and cached data.
+    fn print_line(&mut self, bytes: &[u8], line_number: u64, is_context: bool) -> io::Result<()> {
+        use std::fmt::Write as _;
+
+        let separator = if is_context { '-' } else { ':' };
+        let mut emit = |part: &[u8]| {
+            if let Some(path) = self.prefix_name {
+                self.out.push_str(path);
+                self.out.push(separator);
+            }
+            if self.line_nums {
+                write!(self.out, "{line_number}{separator}").expect("writing to a String is infallible");
+            }
+            self.out.push_str(&String::from_utf8_lossy(part));
+            self.out.push('\n');
+        };
+        if self.only_matching && self.invert_match == is_context {
+            self.matcher.find_iter(bytes, |m| {
+                emit(&bytes[m.start()..m.end()]);
+                true
+            })?;
+        } else {
+            emit(bytes);
+        }
+        Ok(())
+    }
+}
+
 impl Sink for SearchSink<'_> {
     type Error = io::Error;
 
@@ -2523,36 +2563,25 @@ impl Sink for SearchSink<'_> {
         _searcher: &grep_searcher::Searcher,
         mat: &SinkMatch<'_>,
     ) -> Result<bool, Self::Error> {
-        self.count += 1;
         if let Some(flag) = self.found_any {
             flag.store(true, Ordering::Relaxed);
         }
         if self.quiet || self.files_with_matches {
+            self.count += 1;
             return Ok(false);
         }
-        if self.count_only {
-            return Ok(true);
-        }
-        let line_bytes = trim_crlf_bytes(mat.bytes());
-        let lnum = mat.line_number().unwrap_or(0);
-        if self.only_matching && !self.invert_match {
-            let _ = self.matcher.find_iter(line_bytes, |m| {
-                let snip = String::from_utf8_lossy(&line_bytes[m.start()..m.end()]);
-                match (self.prefix_name, self.line_nums) {
-                    (Some(p), true) => self.out.push_str(&format!("{p}:{lnum}:{snip}\n")),
-                    (Some(p), false) => self.out.push_str(&format!("{p}:{snip}\n")),
-                    (None, true) => self.out.push_str(&format!("{lnum}:{snip}\n")),
-                    (None, false) => self.out.push_str(&format!("{snip}\n")),
-                }
+        let bytes = trim_crlf_bytes(mat.bytes());
+        // ripgrep -c -o counts each regex occurrence (including zero-width matches).
+        // Inverted results have no matching spans and retain one count per selected line.
+        if self.count_only && self.only_matching && !self.invert_match {
+            self.matcher.find_iter(bytes, |_| {
+                self.count += 1;
                 true
-            });
+            })?;
         } else {
-            let text = String::from_utf8_lossy(line_bytes);
-            match (self.prefix_name, self.line_nums) {
-                (Some(p), true) => self.out.push_str(&format!("{p}:{lnum}:{text}\n")),
-                (Some(p), false) => self.out.push_str(&format!("{p}:{text}\n")),
-                (None, true) => self.out.push_str(&format!("{lnum}:{text}\n")),
-                (None, false) => self.out.push_str(&format!("{text}\n")),
+            self.count += 1;
+            if !self.count_only {
+                self.print_line(bytes, mat.line_number().unwrap_or(0), false)?;
             }
         }
         Ok(true)
@@ -2563,26 +2592,18 @@ impl Sink for SearchSink<'_> {
         _searcher: &grep_searcher::Searcher,
         ctx: &SinkContext<'_>,
     ) -> Result<bool, Self::Error> {
-        if self.quiet || self.count_only || self.files_with_matches || self.only_matching {
+        if self.quiet || self.count_only || self.files_with_matches {
             return Ok(true);
         }
         if !matches!(ctx.kind(), SinkContextKind::Before | SinkContextKind::After) {
             return Ok(true);
         }
-        let line_bytes = trim_crlf_bytes(ctx.bytes());
-        let text = String::from_utf8_lossy(line_bytes);
-        let lnum = ctx.line_number().unwrap_or(0);
-        match (self.prefix_name, self.line_nums) {
-            (Some(p), true) => self.out.push_str(&format!("{p}-{lnum}-{text}\n")),
-            (Some(p), false) => self.out.push_str(&format!("{p}-{text}\n")),
-            (None, true) => self.out.push_str(&format!("{lnum}-{text}\n")),
-            (None, false) => self.out.push_str(&format!("{text}\n")),
-        }
+        self.print_line(trim_crlf_bytes(ctx.bytes()), ctx.line_number().unwrap_or(0), true)?;
         Ok(true)
     }
 
     fn context_break(&mut self, _searcher: &grep_searcher::Searcher) -> Result<bool, Self::Error> {
-        if !self.quiet && !self.count_only && !self.files_with_matches && !self.only_matching {
+        if !self.quiet && !self.count_only && !self.files_with_matches {
             self.out.push_str("--\n");
         }
         Ok(true)
@@ -3262,6 +3283,16 @@ fn run_search_sync(
         i += 1;
     }
 
+    // grep ignores context with -o and counts lines with -c -o. Normalize its flags
+    // once so the shared searcher can apply ripgrep semantics on every input path.
+    if !is_rg && only_matching {
+        before_ctx = 0;
+        after_ctx = 0;
+        if count_only {
+            only_matching = false;
+        }
+    }
+
     let mut pos_iter = positional.into_iter();
     if !files_mode && patterns.is_empty() {
         let pat = pos_iter
@@ -3425,7 +3456,8 @@ fn run_search_sync(
         }
         if files_with_matches && match_count > 0 {
             out = "(standard input)\n".to_string();
-        } else if count_only {
+        } else if count_only && (match_count > 0 || !is_rg) {
+            // An empty ripgrep count omits the input, just as it does for a file.
             out = format!("{match_count}\n");
         } else if !text_mode && match_count > 0 {
             if let Some(off) = binary_offset {
@@ -9371,6 +9403,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rg_only_matching_counts_spans_and_keeps_context_across_sources() {
+        let base = std::env::temp_dir().join(format!("fastsh_rg_only_matches_{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("input.txt"), "top\naa\nnext\nskip\nbefore\nxaa!\nend\n").unwrap();
+        let cwd = base.to_string_lossy();
+        let context = "1-top\n2:a\n2:a\n3-next\n--\n5-before\n6:a\n6:a\n7-end\n";
+
+        // Suppress paths in directory results to compare explicit, cold and warm
+        // searches to the same stdin oracle. The pattern must exclude the context lines.
+        for source in ["pipe", "input.txt", ".", "."] {
+            let command = |args: &str| match source {
+                "pipe" => format!("cat input.txt | rg -I {args}"),
+                path => format!("rg -I {args} {path}"),
+            };
+            for (args, expected) in [("-c -o a", "4\n"), ("-n -o -C1 a", context)] {
+                let out = run_command(&command(args), Some(&cwd), None).await.unwrap();
+                assert_eq!(out.exit_code, 0, "{source} {args}: {}", out.stderr);
+                assert_eq!(out.stdout, expected, "{source} {args}");
+            }
+        }
+
+        // Empty matches advance through the regex iterator. grep -c -o counts lines
+        // and grep -o ignores context, unlike rg. Neither command needs an external tool.
+        for (cmd, expected) in [
+            ("printf 'aa\\nx\\n\\n' | rg -c -o '^|a'", "4\n"),
+            ("printf 'aa\\nx\\n\\n' | rg -m1 -c -o '^|a'", "2\n"),
+            ("printf 'aa\\nx\\n' | grep -c -o a", "1\n"),
+            ("printf 'aa\\nx\\n' | grep -n -o -C1 a", "1:a\n1:a\n"),
+            ("printf 'xx aa xx\\nx\\n' | rg -v -n -o -C1 a", "1-a\n1-a\n2:x\n"),
+        ] {
+            let out = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
+            assert_eq!(out.stdout, expected, "{cmd}");
+        }
+        workspace_cache::global().unwatch_root(&base);
+        fs::remove_file(base.join("input.txt")).unwrap();
+        fs::remove_dir(base).unwrap();
+    }
+
+    #[tokio::test]
     async fn rg_distinguishes_read_errors_from_no_matches() {
         let base = std::env::temp_dir().join(format!("fastsh_rg_status_{}", std::process::id()));
         fs::create_dir_all(&base).unwrap();
@@ -10365,12 +10437,16 @@ mod tests {
                 after_any: vec![],
             },
         ];
-        let out = run_batch_with_opts(jobs, None, None, true).await;
-        assert_eq!(out.results[0].as_ref().unwrap().exit_code, 9);
-        let err = out.results[1]
-            .as_ref()
-            .expect_err("second job must be skipped under fail_fast");
-        assert!(err.contains("skipped: fail_fast aborted batch"), "err: {err}");
+        let mut named = jobs.clone();
+        named[0].id = Some("first".into());
+        named[1].id = Some("second".into());
+        for jobs in [jobs, named] {
+            let out = run_batch_with_opts(jobs.clone(), None, None, true).await;
+            assert_eq!(out.results[0].as_ref().unwrap().exit_code, 9);
+            let err = out.results[1].as_ref().expect_err("second job must be skipped");
+            assert!(is_skipped_job(err), "{err}");
+            assert!(out.format_output(&jobs).contains("1 failed · 1 skipped"));
+        }
     }
 
     #[tokio::test]

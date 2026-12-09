@@ -73,10 +73,57 @@ extern "system" {
     fn GetACP() -> u32;
 }
 
+/// Read the machine's legacy OEM code page. A UTF-8 process manifest changes
+/// what GetOEMCP reports for this executable, even when its pipe-connected
+/// children still use the machine default. This lookup needs no console handle.
+#[cfg(windows)]
+fn machine_oem_code_page() -> Option<u32> {
+    use windows_sys::core::s;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{RegGetValueA, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+
+    // OEMCP is a decimal REG_SZ. Its digits are identical in ANSI and UTF-8;
+    // RegGetValueA guarantees a terminating NUL on success.
+    let mut digits = [0u8; 12];
+    let mut size = digits.len() as u32;
+    let status = unsafe {
+        RegGetValueA(
+            HKEY_LOCAL_MACHINE,
+            s!("SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage"),
+            s!("OEMCP"),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            digits.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    std::ffi::CStr::from_bytes_until_nul(&digits).ok()?.to_str().ok()?.parse().ok()
+}
+
+/// A native OEM page is authoritative when available. If the process sees
+/// UTF-8, consult the machine setting to distinguish a UTF-8 machine from
+/// a UTF-8 manifest. Retain the ANSI fallback for unavailable OEM decoders.
+#[cfg(windows)]
+fn default_console_encoding(
+    process_oem: u32,
+    process_ansi: u32,
+    read_machine_oem: impl FnOnce() -> Option<u32>,
+) -> Option<&'static Encoding> {
+    let oem = if process_oem == 65001 {
+        read_machine_oem().unwrap_or(process_oem)
+    } else {
+        process_oem
+    };
+    encoding_for_windows_code_page(oem).or_else(|| encoding_for_windows_code_page(process_ansi))
+}
+
 /// 获取本机 Windows 控制台的默认非 UTF-8 兜底编码（进程级缓存）。
 ///
 /// 优先尊重 `FASTSH_CONSOLE_ENCODING` 环境变量覆盖（支持 `none`/`utf-8` 关闭自动转码）；
-/// 否则在 Windows 上读取 `GetOEMCP()`（回退 `GetACP()`），例如简体中文系统 CP936 映射为 GB18030。
+/// 否则使用系统 OEM 代码页；UTF-8 进程读取机器的 OEMCP 以识别旧程序写入管道的字节。
 fn system_console_fallback_encoding() -> Option<&'static Encoding> {
     if let Ok(raw) = std::env::var("FASTSH_CONSOLE_ENCODING") {
         let trimmed = raw.trim();
@@ -93,13 +140,8 @@ fn system_console_fallback_encoding() -> Option<&'static Encoding> {
     *CACHED_SYS_CP.get_or_init(|| {
         #[cfg(windows)]
         {
-            // 控制台原生程序（cmd/ver/ipconfig/netstat 等）通常遵循 OEM 代码页；若为 UTF-8 再查 ANSI 代码页
-            let oem = unsafe { GetOEMCP() };
-            if let Some(enc) = encoding_for_windows_code_page(oem) {
-                return Some(enc);
-            }
-            let acp = unsafe { GetACP() };
-            encoding_for_windows_code_page(acp)
+            // These parameterless Win32 APIs inspect this process's effective code pages.
+            default_console_encoding(unsafe { GetOEMCP() }, unsafe { GetACP() }, machine_oem_code_page)
         }
         #[cfg(not(windows))]
         {
@@ -1226,6 +1268,19 @@ mod tests {
         let mut out = Vec::new();
         transcode_reader(OneByteReader(&u16_bom), &mut out, UTF_16LE, UTF_8, false).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "テスト");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn console_encoding_distinguishes_process_utf8_from_machine_utf8() {
+        // Simulate the same UTF-8-manifest binary on mainland Chinese, Japanese,
+        // and system-wide UTF-8 installations without changing machine settings.
+        assert_eq!(default_console_encoding(65001, 65001, || Some(936)), Some(encoding_rs::GB18030));
+        assert_eq!(default_console_encoding(65001, 65001, || Some(932)), Some(encoding_rs::SHIFT_JIS));
+        assert_eq!(default_console_encoding(65001, 65001, || Some(65001)), None);
+        assert_eq!(default_console_encoding(65001, 65001, || None), None);
+        assert_eq!(default_console_encoding(65001, 1251, || None), Some(encoding_rs::WINDOWS_1251));
+        assert_eq!(default_console_encoding(950, 1252, || panic!("unnecessary lookup")), Some(encoding_rs::BIG5));
     }
 
     #[test]

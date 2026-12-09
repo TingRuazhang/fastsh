@@ -57,80 +57,63 @@ pub fn save_overflow_file(text: &str) -> Result<PathBuf, std::io::Error> {
     Ok(save_path)
 }
 
+/// Length of an escape at the start of this slice. Incomplete sequences retain
+/// the same plain-text recovery as full output, always at a UTF-8 boundary.
+fn ansi_sequence_len(bytes: &[u8]) -> usize {
+    let Some(&next) = bytes.get(1) else { return 1 };
+    match next {
+        b'[' => {
+            // CSI parameters and intermediates precede a single ASCII final byte.
+            let mut j = 2;
+            while j < bytes.len() && (0x20..=0x3f).contains(&bytes[j]) {
+                j += 1;
+            }
+            j + usize::from(bytes.get(j).is_some_and(|b| (0x40..=0x7e).contains(b)))
+        }
+        b']' => {
+            // OSC hyperlinks terminate at BEL or ESC-backslash. A malformed
+            // sequence must not swallow the next line of the log.
+            let mut j = 2;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                if bytes[j] == 0x07 { return j + 1; }
+                if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') { return j + 2; }
+                j += 1;
+            }
+            2
+        }
+        0x20..=0x2f => {
+            // Other ECMA-48 sequences can contain multiple intermediates.
+            let mut j = 2;
+            while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+                j += 1;
+            }
+            j + usize::from(bytes.get(j).is_some_and(|b| (0x30..=0x7e).contains(b)))
+        }
+        0x30..=0x7e => 2,
+        _ => 1,
+    }
+}
+
+/// Yield borrowed visible runs so a preview can skip an entire hyperlink and
+/// copy only its visible label, even when the URL exceeds the preview budget.
+fn ansi_text_segments(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        while !text.is_empty() {
+            let next = memchr::memchr(0x1b, text.as_bytes()).unwrap_or(text.len());
+            if next > 0 {
+                let (visible, rest) = text.split_at(next);
+                text = rest;
+                return Some(visible);
+            }
+            text = &text[ansi_sequence_len(text.as_bytes())..];
+        }
+        None
+    })
+}
+
 /// Strips ANSI/VT CSI and OSC escape sequences while preserving plain UTF-8 text.
 pub fn strip_ansi(input: &str) -> String {
-    if !input.as_bytes().contains(&0x1b) {
-        return input.to_string();
-    }
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b {
-            if i + 1 >= bytes.len() {
-                break;
-            }
-            match bytes[i + 1] {
-                b'[' => {
-                    // CSI: ESC [ (params 0x30..=0x3f)* (inter 0x20..=0x2f)* (final 0x40..=0x7e)
-                    let mut j = i + 2;
-                    while j < bytes.len() && (0x20..=0x3f).contains(&bytes[j]) {
-                        j += 1;
-                    }
-                    if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
-                        i = j + 1;
-                    } else {
-                        i = j;
-                    }
-                }
-                b']' => {
-                    // OSC: ESC ] ... BEL (0x07) or ST (ESC \)
-                    let mut j = i + 2;
-                    let mut closed = false;
-                    while j < bytes.len() {
-                        if bytes[j] == 0x07 {
-                            j += 1;
-                            closed = true;
-                            break;
-                        }
-                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
-                            j += 2;
-                            closed = true;
-                            break;
-                        }
-                        if bytes[j] == b'\n' {
-                            break;
-                        }
-                        j += 1;
-                    }
-                    i = if closed { j } else { i + 2 };
-                }
-                _ => {
-                    let b1 = bytes[i + 1];
-                    if (0x20..=0x2f).contains(&b1) {
-                        // ECMA-48 intermediate bytes (e.g. `ESC ( B` ISO-2022 charset switch) + final byte
-                        let mut j = i + 2;
-                        while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
-                            j += 1;
-                        }
-                        if j < bytes.len() && (0x30..=0x7e).contains(&bytes[j]) {
-                            j += 1;
-                        }
-                        i = j;
-                    } else if (0x30..=0x7e).contains(&b1) {
-                        i += 2;
-                    } else {
-                        // Do not eat lead byte of a following UTF-8 char or control sequence.
-                        i += 1;
-                    }
-                }
-            }
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    ansi_text_segments(input).collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -847,17 +830,35 @@ pub enum JobOutput {
     OnError,
 }
 
-/// Include a bounded preview from each stream so stderr-only tools such as Cargo still
-/// have a useful summary. Limit the input before stripping ANSI to avoid copying huge lines.
+/// Collect at most 160 visible bytes. Lines containing only whitespace and
+/// terminal controls are skipped when choosing the final message in a stream.
+fn summary_line_preview(line: &str) -> Option<String> {
+    const LIMIT: usize = 160;
+    let mut preview = String::new();
+    let mut truncated = false;
+    let mut has_text = false;
+    for part in ansi_text_segments(line) {
+        has_text |= !part.trim().is_empty();
+        if !truncated {
+            let end = floor_char_boundary(part, LIMIT - preview.len());
+            preview.push_str(&part[..end]);
+            truncated = end < part.len();
+        }
+        if truncated && has_text {
+            preview.push('…');
+            break;
+        }
+    }
+    has_text.then_some(preview)
+}
+
+/// Summarize stdout and stderr independently. Byte counts describe the original
+/// captured streams; selecting a preview never changes data seen by later jobs.
 fn summarize_job(run: &RunOutput) -> String {
-    const PREVIEW_BYTES: usize = 160;
     let mut summary = format!("[ok · {} B stdout, {} B stderr]\n", run.stdout.len(), run.stderr.len());
     for (label, stream) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
-        if let Some(line) = stream.lines().rfind(|line| !line.trim().is_empty()) {
-            let end = floor_char_boundary(line, PREVIEW_BYTES);
-            let preview = strip_ansi(&line[..end]);
-            let suffix = if end < line.len() { "…" } else { "" };
-            summary.push_str(&format!("{label}: {preview}{suffix}\n"));
+        if let Some(preview) = stream.lines().rev().find_map(summary_line_preview) {
+            summary.push_str(&format!("{label}: {preview}\n"));
         }
     }
     summary
@@ -941,9 +942,11 @@ pub fn format_budgeted_batch_measured(
                 src_refs.push(if full { run.source_ref.as_ref() } else { None });
             }
             Err(err) => {
-                error_count += 1;
-                if err.starts_with("skipped:") {
+                // A dependency skip never ran and has its own footer counter.
+                if crate::shell::is_skipped_job(err) {
                     skipped_count += 1;
+                } else {
+                    error_count += 1;
                 }
                 exit_failed_flags.push(true);
                 has_both_streams_flags.push(false);
@@ -1260,7 +1263,8 @@ mod tests {
         let out = format_budgeted_batch_measured(&batch, &jobs, 8800, false, &modes);
         assert!(!out.spilled);
         for expected in ["[ok]", "界…", "stderr: last warning", "failed stdout", "failure details",
-                         "exit 7", "timeout details", "timed out", "skipped: dependency failed", "final answer"] {
+                         "exit 7", "timeout details", "timed out", "skipped: dependency failed", "final answer",
+                         "2 failed · 1 skipped"] {
             assert!(out.text.contains(expected), "{expected}: {}", out.text);
         }
         for hidden in ["hidden intermediate", "discarded first line", "discarded first warning"] {
@@ -1268,6 +1272,19 @@ mod tests {
         }
         let capped = format_budgeted_batch_measured(&batch, &jobs, 110, false, &modes);
         assert!(capped.sent_bytes <= 110);
+    }
+
+    #[test]
+    fn summaries_choose_visible_text_before_applying_byte_limits() {
+        // A URL longer than the preview budget still contributes zero visible bytes.
+        let url = "a".repeat(300);
+        let mut run = mk_run(&format!("\x1b]8;;https://example.invalid/{url}\x1b\\report\x1b]8;;\x1b\\\n\x1b[0m\n"));
+        run.stderr = "warning\n\x1b[0m  \n".into();
+        let summary = summarize_job(&run);
+        assert!(summary.contains("\nstdout: report\nstderr: warning\n"), "{summary}");
+        assert_eq!(summary_line_preview("\x1b[0m  \x1b[31m"), None);
+        assert_eq!(summary_line_preview(&format!("{}\x1b[0m界x", "a".repeat(159))),
+                   Some(format!("{}…", "a".repeat(159))));
     }
 
     #[test]

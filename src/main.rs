@@ -674,7 +674,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     Ok(run) if run.exit_code != 0 && exit_code == 0 => {
                         exit_code = run.exit_code;
                     }
-                    Err(_) if exit_code == 0 => {
+                    // Input order can put a skipped dependent before the failed job.
+                    // Preserve the exit code of the command that actually ran.
+                    Err(reason) if exit_code == 0 && !shell::is_skipped_job(reason) => {
                         exit_code = 1;
                     }
                     _ => {}
