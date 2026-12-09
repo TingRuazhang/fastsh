@@ -61,9 +61,12 @@ enum Commands {
         /// Default per-job timeout in milliseconds
         #[arg(long)]
         timeout_ms: Option<u64>,
-        /// Read JSON array of strings or {cmd, cwd?, timeout_ms?} objects from stdin
+        /// Read JSON array of strings or {id?, cmd, cwd?, timeout_ms?, after?, after_any?} objects from stdin
         #[arg(long)]
         stdin: bool,
+        /// Stop launching remaining jobs after the first failure
+        #[arg(long)]
+        fail_fast: bool,
     },
     /// Run 1-second latency profiler and Windows 11 Dev Drive check
     Doctor,
@@ -131,15 +134,63 @@ enum Commands {
     },
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum StdinBatchItem {
-    Cmd(String),
-    Obj {
-        cmd: String,
-        cwd: Option<String>,
-        timeout_ms: Option<u64>,
-    },
+/// CLI `fastsh batch --stdin` 对象条目定义：完整支持 DAG 依赖并禁止静默忽略未知字段。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StdinBatchJobObj {
+    id: Option<String>,
+    cmd: String,
+    cwd: Option<String>,
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    after: Vec<String>,
+    #[serde(default)]
+    after_any: Vec<String>,
+}
+
+/// 解析 `fastsh batch --stdin` 的 JSON 数组载荷。
+///
+/// 支持纯字符串数组或完整对象数组（含 `id` / `after` / `after_any` DAG 字段），
+/// 若对象中出现拼写错误或未知字段则立即报错，避免静默丢弃依赖关系。
+fn parse_stdin_batch_jobs(
+    raw: &str,
+    default_cwd: Option<&str>,
+    default_timeout_ms: Option<u64>,
+) -> anyhow::Result<Vec<BatchJob>> {
+    let values: Vec<serde_json::Value> = serde_json::from_str(raw)?;
+    let mut jobs = Vec::with_capacity(values.len());
+    for (idx, val) in values.into_iter().enumerate() {
+        match val {
+            serde_json::Value::String(c) => jobs.push(BatchJob {
+                id: None,
+                cmd: c,
+                cwd: default_cwd.map(str::to_string),
+                timeout_ms: default_timeout_ms,
+                after: Vec::new(),
+                after_any: Vec::new(),
+            }),
+            serde_json::Value::Object(_) => {
+                let obj: StdinBatchJobObj = serde_json::from_value(val)
+                    .map_err(|e| anyhow::anyhow!("batch --stdin job #{}: {e}", idx + 1))?;
+                jobs.push(BatchJob {
+                    id: obj.id,
+                    cmd: obj.cmd,
+                    cwd: obj.cwd.or_else(|| default_cwd.map(str::to_string)),
+                    timeout_ms: obj.timeout_ms.or(default_timeout_ms),
+                    after: obj.after,
+                    after_any: obj.after_any,
+                });
+            }
+            other => {
+                anyhow::bail!(
+                    "batch --stdin job #{}: expected string or object, got {}",
+                    idx + 1,
+                    other
+                );
+            }
+        }
+    }
+    Ok(jobs)
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -566,37 +617,14 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             max_concurrency,
             timeout_ms,
             stdin,
+            fail_fast,
         } => {
             let resolved_root = resolve_cli_root(None)?;
             let mut jobs = Vec::new();
             if stdin {
                 let mut raw = String::new();
                 std::io::stdin().read_to_string(&mut raw)?;
-                let items: Vec<StdinBatchItem> = serde_json::from_str(&raw)?;
-                for item in items {
-                    match item {
-                        StdinBatchItem::Cmd(c) => jobs.push(BatchJob {
-                            id: None,
-                            cmd: c,
-                            cwd: cwd.clone(),
-                            timeout_ms,
-                            after: Vec::new(),
-                            after_any: Vec::new(),
-                        }),
-                        StdinBatchItem::Obj {
-                            cmd,
-                            cwd: item_cwd,
-                            timeout_ms: item_timeout,
-                        } => jobs.push(BatchJob {
-                            id: None,
-                            cmd,
-                            cwd: item_cwd.or_else(|| cwd.clone()),
-                            timeout_ms: item_timeout.or(timeout_ms),
-                            after: Vec::new(),
-                            after_any: Vec::new(),
-                        }),
-                    }
-                }
+                jobs.extend(parse_stdin_batch_jobs(&raw, cwd.as_deref(), timeout_ms)?);
             }
             for c in cmds {
                 jobs.push(BatchJob {
@@ -611,7 +639,13 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             if jobs.is_empty() {
                 anyhow::bail!("no batch jobs provided");
             }
-            let batch_out = shell::run_batch_with_root(jobs.clone(), max_concurrency, resolved_root.as_deref()).await;
+            let batch_out = shell::run_batch_with_opts(
+                jobs.clone(),
+                max_concurrency,
+                resolved_root.as_deref(),
+                fail_fast,
+            )
+            .await;
             let formatted_text = batch_out.format_output(&jobs);
             let measured = output::FormattedOutput {
                 text: formatted_text.clone(),
@@ -792,5 +826,26 @@ mod tests {
                 output::DEFAULT_ANTIGRAVITY_RUN_MAX_OUTPUT_BYTES
             );
         }
+    }
+
+    #[test]
+    fn parse_stdin_batch_jobs_supports_dag_and_rejects_unknown_fields() {
+        let raw = r#"[
+            "echo simple",
+            {"id": "a", "cmd": "echo A"},
+            {"id": "b", "cmd": "echo B", "after": ["a"], "after_any": []}
+        ]"#;
+        let jobs = parse_stdin_batch_jobs(raw, Some("C:/tmp"), Some(5000)).unwrap();
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs[0].cmd, "echo simple");
+        assert_eq!(jobs[1].id.as_deref(), Some("a"));
+        assert_eq!(jobs[2].after, vec!["a"]);
+        assert_eq!(jobs[2].cwd.as_deref(), Some("C:/tmp"));
+        assert_eq!(jobs[2].timeout_ms, Some(5000));
+
+        // 未知字段必须报错，禁止静默忽略
+        let bad = r#"[{"cmd": "echo hi", "afterr": ["a"]}]"#;
+        let err = parse_stdin_batch_jobs(bad, None, None).unwrap_err().to_string();
+        assert!(err.contains("unknown field"), "err: {err}");
     }
 }

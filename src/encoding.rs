@@ -1,9 +1,11 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use deno_task_shell::{
     ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter,
@@ -36,6 +38,138 @@ impl Write for PipeWriterAdapter<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+/// 将 Windows 代码页编号映射为 `encoding_rs` 解码器，用于自动还原非 UTF-8 控制台子进程输出。
+fn encoding_for_windows_code_page(cp: u32) -> Option<&'static Encoding> {
+    match cp {
+        // 65001 本身就是 UTF-8，无需兜底转码
+        0 | 65001 => None,
+        936 | 54936 => Some(encoding_rs::GB18030),
+        950 => Some(encoding_rs::BIG5),
+        932 => Some(encoding_rs::SHIFT_JIS),
+        949 => Some(encoding_rs::EUC_KR),
+        874 => Some(encoding_rs::WINDOWS_874),
+        1250 => Some(encoding_rs::WINDOWS_1250),
+        1251 => Some(encoding_rs::WINDOWS_1251),
+        1252 | 850 | 437 => Some(encoding_rs::WINDOWS_1252),
+        1253 => Some(encoding_rs::WINDOWS_1253),
+        1254 => Some(encoding_rs::WINDOWS_1254),
+        1255 => Some(encoding_rs::WINDOWS_1255),
+        1256 => Some(encoding_rs::WINDOWS_1256),
+        1257 => Some(encoding_rs::WINDOWS_1257),
+        1258 => Some(encoding_rs::WINDOWS_1258),
+        20866 => Some(encoding_rs::KOI8_R),
+        21866 => Some(encoding_rs::KOI8_U),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetOEMCP() -> u32;
+    fn GetACP() -> u32;
+}
+
+/// 获取本机 Windows 控制台的默认非 UTF-8 兜底编码（进程级缓存）。
+///
+/// 优先尊重 `FASTSH_CONSOLE_ENCODING` 环境变量覆盖（支持 `none`/`utf-8` 关闭自动转码）；
+/// 否则在 Windows 上读取 `GetOEMCP()`（回退 `GetACP()`），例如简体中文系统 CP936 映射为 GB18030。
+fn system_console_fallback_encoding() -> Option<&'static Encoding> {
+    if let Ok(raw) = std::env::var("FASTSH_CONSOLE_ENCODING") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return match resolve_encoding_mode(trimmed) {
+                Ok(EncodingMode::None) => None,
+                Ok(EncodingMode::Explicit(enc)) if enc == UTF_8 => None,
+                Ok(EncodingMode::Explicit(enc)) => Some(enc),
+                _ => None,
+            };
+        }
+    }
+    static CACHED_SYS_CP: OnceLock<Option<&'static Encoding>> = OnceLock::new();
+    *CACHED_SYS_CP.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            // 控制台原生程序（cmd/ver/ipconfig/netstat 等）通常遵循 OEM 代码页；若为 UTF-8 再查 ANSI 代码页
+            let oem = unsafe { GetOEMCP() };
+            if let Some(enc) = encoding_for_windows_code_page(oem) {
+                return Some(enc);
+            }
+            let acp = unsafe { GetACP() };
+            encoding_for_windows_code_page(acp)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    })
+}
+
+/// 判断字节片段是否大概率为非文本二进制流（前 8 KB 含 NUL 且非 UTF-16 BOM），避免破坏二进制管道输出。
+fn looks_like_binary_stream(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return false;
+    }
+    let probe_len = bytes.len().min(8192);
+    memchr::memchr(0, &bytes[..probe_len]).is_some()
+}
+
+/// 使用指定的兜底编码解码控制台子进程字节流，保证合法 UTF-8 零拷贝且混合编码逐行无损还原。
+pub(crate) fn decode_console_bytes_with_fallback<'a>(
+    bytes: &'a [u8],
+    fallback: Option<&'static Encoding>,
+) -> Cow<'a, str> {
+    // 1. 快路径：纯 ASCII 或合法 UTF-8（含 python/node/git/chcp 65001）零拷贝直接返回
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Cow::Borrowed(s);
+    }
+    // 2. UTF-16 BOM 支持
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let (decoded, _) = UTF_16LE.decode_without_bom_handling(rest);
+        return Cow::Owned(decoded.into_owned());
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let (decoded, _) = UTF_16BE.decode_without_bom_handling(rest);
+        return Cow::Owned(decoded.into_owned());
+    }
+    // 3. 无兜底编码或疑似二进制流时退回标准有损 UTF-8 解码，避免误改二进制内容
+    let Some(enc) = fallback else {
+        return String::from_utf8_lossy(bytes);
+    };
+    if looks_like_binary_stream(bytes) {
+        return String::from_utf8_lossy(bytes);
+    }
+
+    // 4. 逐行容错解码：允许同一输出中混排 UTF-8 行与本地代码页（如 CP936/GBK）行而不互相破坏
+    let mut out = String::with_capacity(bytes.len() + 16);
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        if let Ok(valid_utf8) = std::str::from_utf8(line) {
+            out.push_str(valid_utf8);
+        } else {
+            let (decoded, _, _) = enc.decode(line);
+            out.push_str(&decoded);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// 解码外部控制台进程输出为 UTF-8 字符串，在中文等非 UTF-8 Windows 代码页下自动避免乱码。
+pub(crate) fn decode_console_bytes(bytes: &[u8]) -> Cow<'_, str> {
+    decode_console_bytes_with_fallback(bytes, system_console_fallback_encoding())
+}
+
+/// 若外部进程输出的文本流为非 UTF-8 本地代码页，将其转为 UTF-8 字节后写入管道；
+/// 合法 UTF-8 与二进制流保持零拷贝原样透传。
+pub(crate) fn transcode_console_bytes_if_text(bytes: &[u8]) -> Cow<'_, [u8]> {
+    if std::str::from_utf8(bytes).is_ok() || looks_like_binary_stream(bytes) {
+        return Cow::Borrowed(bytes);
+    }
+    match decode_console_bytes(bytes) {
+        Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
+        Cow::Owned(s) => Cow::Owned(s.into_bytes()),
     }
 }
 
@@ -1092,5 +1226,32 @@ mod tests {
         let mut out = Vec::new();
         transcode_reader(OneByteReader(&u16_bom), &mut out, UTF_16LE, UTF_8, false).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "テスト");
+    }
+
+    #[test]
+    fn console_bytes_decode_gbk_utf8_mixed_and_binary_safely() {
+        // 复现中文 Windows CP936/GBK 字节证据：B0 E6 B1 BE B2 E2 CA D4 = "版本测试"
+        let gbk_bytes: &[u8] = &[0xB0, 0xE6, 0xB1, 0xBE, 0xB2, 0xE2, 0xCA, 0xD4];
+        let decoded = decode_console_bytes_with_fallback(gbk_bytes, Some(encoding_rs::GB18030));
+        assert_eq!(decoded, "版本测试");
+        assert!(!decoded.contains('\u{FFFD}'));
+
+        // 合法 UTF-8 走零拷贝快路径
+        let utf8_bytes = "版本测试 UTF-8\n".as_bytes();
+        let fast = decode_console_bytes_with_fallback(utf8_bytes, Some(encoding_rs::GB18030));
+        assert!(matches!(fast, Cow::Borrowed("版本测试 UTF-8\n")));
+
+        // 同一输出中混排 UTF-8 行与 GBK 行均应完整还原
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice("第一行UTF8\n".as_bytes());
+        mixed.extend_from_slice(gbk_bytes);
+        mixed.push(b'\n');
+        let mixed_out = decode_console_bytes_with_fallback(&mixed, Some(encoding_rs::GB18030));
+        assert_eq!(mixed_out, "第一行UTF8\n版本测试\n");
+
+        // 含 NUL 的二进制流不误转码
+        let bin: &[u8] = &[0x89, b'P', b'N', b'G', 0x00, 0xB0, 0xE6];
+        assert!(looks_like_binary_stream(bin));
+        assert!(matches!(transcode_console_bytes_if_text(bin), Cow::Borrowed(_)));
     }
 }

@@ -84,6 +84,8 @@ pub struct ExecStats {
     pub reaped_helpers: AtomicUsize,
     pub timed_out: AtomicBool,
     pub abort_flag: AtomicBool,
+    /// 记录本次命令执行链路（含管道上游）是否触发过 `--root` 越界拦截，防止被管道下游 exit 0 掩盖。
+    pub root_blocked: AtomicBool,
     pub web_tag: Mutex<Option<String>>,
     pub hint: Mutex<Option<String>>,
     pub source_ref: Mutex<Option<SourceRef>>,
@@ -272,6 +274,7 @@ impl ExecCtx {
                             }
                         }
                     }
+                    self.stats.root_blocked.store(true, Ordering::Relaxed);
                     Err(err)
                 }
             },
@@ -1566,10 +1569,14 @@ impl ShellCommand for ExternalWinCommand {
                             stats_for_ext.timed_out.store(true, Ordering::Relaxed);
                         }
                         if !ext.stdout.is_empty() {
-                            let _ = stdout.write_all(&ext.stdout);
+                            // 外部控制台程序在非 UTF-8 Windows 代码页（如 CP936）下输出的文本先转为 UTF-8，
+                            // 确保管道下游（如 head/rg）及最终结果不出现 U+FFFD 乱码。
+                            let out_utf8 = crate::encoding::transcode_console_bytes_if_text(&ext.stdout);
+                            let _ = stdout.write_all(&out_utf8);
                         }
                         if !ext.stderr.is_empty() {
-                            let _ = stderr.write_all(&ext.stderr);
+                            let err_utf8 = crate::encoding::transcode_console_bytes_if_text(&ext.stderr);
+                            let _ = stderr.write_all(&err_utf8);
                         }
                         ext.exit_code
                     }
@@ -1917,6 +1924,16 @@ async fn run_command_with_root_env_and_files(
     let elapsed = start.elapsed();
     let elapsed_ms = elapsed.as_millis();
     let elapsed_us = elapsed.as_micros();
+    // 只要管道或复合命令中任一环节触发 `--root` 安全越界拒绝，即便末段命令（如 `head`）返回 0，
+    // 也必须保持非零退出码，防止调用方把安全拦截误判为执行成功。
+    let exit_code = if exit_code == 0
+        && (stats.root_blocked.load(Ordering::Relaxed)
+            || stderr.contains("[blocked by --root"))
+    {
+        1
+    } else {
+        exit_code
+    };
     let web_tag = stats.web_tag.lock().ok().and_then(|g| g.clone());
     let hint = stats.hint.lock().ok().and_then(|g| g.clone());
     let source_ref = stats.source_ref.lock().ok().and_then(|g| g.clone());
@@ -2042,6 +2059,14 @@ pub async fn run_batch_with_opts(
     let has_dag = jobs
         .iter()
         .any(|j| !j.after.is_empty() || !j.after_any.is_empty() || j.id.is_some());
+
+    // 无 DAG 的普通批处理在显式开启 `fail_fast` 且未指定并发度时，按输入顺序串行执行，
+    // 确保前序命令失败后立即确定性地跳过后续命令，避免默认多核并发下同时起跑导致 `fail_fast` 失效。
+    let conc = if !has_dag && fail_fast && max_concurrency.is_none() {
+        1
+    } else {
+        conc
+    };
 
     if !has_dag && !fail_fast {
         let sem = Arc::new(tokio::sync::Semaphore::new(conc));
@@ -5980,6 +6005,7 @@ impl ShellCommand for GuardedCdCommand {
                 )))
             }
             Err(msg) => {
+                self.stats.root_blocked.store(true, Ordering::Relaxed);
                 let _ = context.stderr.write_line(&msg);
                 Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)))
             }
@@ -7852,8 +7878,8 @@ pub(crate) fn dispatch_subcommand(
             }
             (
                 ext.exit_code,
-                String::from_utf8_lossy(&ext.stdout).into_owned(),
-                String::from_utf8_lossy(&ext.stderr).into_owned(),
+                crate::encoding::decode_console_bytes(&ext.stdout).into_owned(),
+                crate::encoding::decode_console_bytes(&ext.stderr).into_owned(),
                 true,
             )
         }
@@ -9358,6 +9384,62 @@ mod tests {
 
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn fail_fast_stops_subsequent_commands_in_plain_batch() {
+        let jobs = vec![
+            BatchJob {
+                id: None,
+                cmd: "exit 9".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            },
+            BatchJob {
+                id: None,
+                cmd: "echo AFTER".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            },
+        ];
+        let out = run_batch_with_opts(jobs, None, None, true).await;
+        assert_eq!(out.results[0].as_ref().unwrap().exit_code, 9);
+        let err = out.results[1]
+            .as_ref()
+            .expect_err("second job must be skipped under fail_fast");
+        assert!(err.contains("skipped: fail_fast aborted batch"), "err: {err}");
+    }
+
+    #[tokio::test]
+    async fn root_fence_rejection_in_pipeline_preserves_nonzero_exit_code() {
+        let base = std::env::temp_dir().join(format!("fastsh-root-pipe-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("fastsh-root-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "topsecret\n").unwrap();
+
+        let cwd_str = base.to_string_lossy().to_string();
+        let out_str = outside.to_string_lossy().replace('\\', "/");
+        let piped = run_command_with_root(
+            &format!("ls \"{out_str}\" | head -n 2"),
+            Some(&cwd_str),
+            None,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_ne!(piped.exit_code, 0, "stdout={} stderr={}", piped.stdout, piped.stderr);
+        assert!(piped.stderr.contains("[blocked by --root"), "stderr: {}", piped.stderr);
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside);
     }
 }
 
