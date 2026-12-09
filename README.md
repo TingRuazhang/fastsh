@@ -1,5 +1,7 @@
 # fastsh
 
+English | [简体中文](README.zh-CN.md)
+
 **Run AI coding agents on Windows at Linux speed — in one standalone `.exe`.**
 
 ---
