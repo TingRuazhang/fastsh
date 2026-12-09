@@ -589,6 +589,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             cwd,
             timeout_ms,
         } => {
+            // 单次 CLI `fastsh run` 执行完毕即退出进程，不存在跨调用复用的热缓存收益；
+            // 关闭 WorkspaceCache 可省去 DirWatcher 线程创建与全量文件字节复制，降低冷态开销。
+            workspace_cache::global().set_enabled(false);
             let resolved_root = resolve_cli_root(None)?;
             let out = shell::run_command_with_root(&cmd, cwd.as_deref(), timeout_ms, resolved_root.as_deref()).await?;
             let formatted_text = out.format_output();

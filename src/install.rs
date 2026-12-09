@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -8,9 +9,38 @@ use serde_json::{json, Map, Value};
 
 static INSTALL_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// 为 Windows `拒绝访问 (os error 5)` 构造可操作的排查提示。
+///
+/// 在开启受控文件夹访问（Controlled Folder Access）或安装终端安全软件的主机上，
+/// 未数字签名的 `fastsh.exe` 复制 `.exe` 或修改用户目录配置时可能被拦截。
+fn permission_denied_hint(err: &io::Error, copying_exe: bool) -> &'static str {
+    if err.kind() != io::ErrorKind::PermissionDenied {
+        return "";
+    }
+    if copying_exe {
+        " (hint: unsigned binary copy may be blocked by Windows Controlled Folder Access or antivirus; retry with `--in-place` or allow fastsh.exe)"
+    } else {
+        " (hint: write may be blocked by Windows Controlled Folder Access, antivirus, or a file lock; allow fastsh.exe or inspect paths with `--dry-run`)"
+    }
+}
+
+/// 若目标文件带有只读属性，在 Windows 上清除只读标志以允许原子替换。
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly_if_needed(path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
 fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            format!("mkdir failed: {e}{}", permission_denied_hint(&e, false))
+        })?;
     }
     Ok(())
 }
@@ -30,13 +60,20 @@ fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
     });
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("write error: {e}"));
+        return Err(format!(
+            "write error: {e}{}",
+            permission_denied_hint(&e, false)
+        ));
     }
     if fs::rename(&tmp_path, path).is_err() {
+        clear_readonly_if_needed(path);
         let _ = fs::remove_file(path);
         if let Err(e) = fs::rename(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!("write error: {e}"));
+            return Err(format!(
+                "write error: {e}{}",
+                permission_denied_hint(&e, false)
+            ));
         }
     }
     Ok(())
@@ -147,10 +184,83 @@ enum ConfigKind {
 struct AgentTarget {
     id: &'static str,
     canonical_name: &'static str,
-    name: &'static str,
+    name: Cow<'static, str>,
     config_path: PathBuf,
     detected: bool,
     kind: ConfigKind,
+}
+
+/// 发现 DSH 所有待管理的 profile 及其 `cordis.patch.yml` 路径。
+///
+/// 除内置的 `web`、`desktop`、`tui`、`headless` 外，还会自动扫描
+/// `%USERPROFILE%\.dsh\profiles\*` 下其他包含 `cordis.patch.yml` 的目录
+/// （跳过 `node_modules`、隐藏目录以及 `*-diag` 诊断目录），确保桌面端及自定义
+/// profile 在安装、规则、钩子与卸载流程中保持一致。
+fn discover_dsh_profiles(homes: &HomePaths) -> Vec<(Cow<'static, str>, PathBuf, bool)> {
+    let dsh_dir = homes.user_profile.join(".dsh");
+    let dsh_profiles = dsh_dir.join("profiles");
+    const KNOWN_DSH_PROFILES: [(&str, &str); 4] = [
+        ("DSH", "web"),
+        ("DSH Desktop", "desktop"),
+        ("DSH TUI", "tui"),
+        ("DSH Headless", "headless"),
+    ];
+
+    let mut discovered: Vec<(Cow<'static, str>, PathBuf, bool)> = Vec::new();
+    let mut seen_lower: Vec<String> = Vec::new();
+    let mut any_cfg = false;
+
+    for (label, profile) in KNOWN_DSH_PROFILES {
+        let cfg = dsh_profiles.join(profile).join("cordis.patch.yml");
+        if cfg.is_file() {
+            any_cfg = true;
+            seen_lower.push(profile.to_ascii_lowercase());
+            discovered.push((Cow::Borrowed(label), cfg, true));
+        }
+    }
+
+    if let Ok(entries) = fs::read_dir(&dsh_profiles) {
+        let mut extras: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if name.starts_with('.')
+                || lower == "node_modules"
+                || lower.ends_with("-diag")
+                || seen_lower.iter().any(|s| s == &lower)
+            {
+                continue;
+            }
+            let cfg = path.join("cordis.patch.yml");
+            if cfg.is_file() {
+                any_cfg = true;
+                seen_lower.push(lower);
+                extras.push((name, cfg));
+            }
+        }
+        extras.sort_by_key(|a| a.0.to_ascii_lowercase());
+        for (name, cfg) in extras {
+            discovered.push((Cow::Owned(format!("DSH ({name})")), cfg, true));
+        }
+    }
+
+    // 即使尚无任何现成 `cordis.patch.yml`，仍保留默认 `web` 条目以展示未检测状态或首次创建
+    if !discovered
+        .iter()
+        .any(|(_, p, _)| p == &dsh_profiles.join("web").join("cordis.patch.yml"))
+    {
+        let web_cfg = dsh_profiles.join("web").join("cordis.patch.yml");
+        let detected = dsh_dir.is_dir() && !any_cfg;
+        discovered.insert(0, (Cow::Borrowed("DSH"), web_cfg, detected));
+    }
+
+    discovered
 }
 
 fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
@@ -173,7 +283,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
         targets.push(AgentTarget {
             id: "antigravity",
             canonical_name: "Antigravity",
-            name: "Antigravity",
+            name: Cow::Borrowed("Antigravity"),
             config_path: agy_cfg_file,
             detected: true,
             kind: agy_kind,
@@ -182,7 +292,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
             targets.push(AgentTarget {
                 id: "antigravity",
                 canonical_name: "Antigravity",
-                name: "Antigravity IDE",
+                name: Cow::Borrowed("Antigravity IDE"),
                 config_path: agy_ide_file,
                 detected: true,
                 kind: agy_kind,
@@ -192,7 +302,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
         targets.push(AgentTarget {
             id: "antigravity",
             canonical_name: "Antigravity",
-            name: "Antigravity",
+            name: Cow::Borrowed("Antigravity"),
             config_path: agy_ide_file.clone(),
             detected: agy_ide_file.is_file() || agy_ide_dir.is_dir(),
             kind: agy_kind,
@@ -204,7 +314,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     targets.push(AgentTarget {
         id: "claude-code",
         canonical_name: "Claude Code",
-        name: "Claude Code",
+        name: Cow::Borrowed("Claude Code"),
         detected: claude_code.is_file(),
         config_path: claude_code,
         kind: agy_kind,
@@ -216,7 +326,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     targets.push(AgentTarget {
         id: "claude-desktop",
         canonical_name: "Claude Desktop",
-        name: "Claude Desktop",
+        name: Cow::Borrowed("Claude Desktop"),
         detected: claude_desktop.is_file() || claude_desktop_dir.is_dir(),
         config_path: claude_desktop,
         kind: agy_kind,
@@ -228,7 +338,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     targets.push(AgentTarget {
         id: "cursor",
         canonical_name: "Cursor",
-        name: "Cursor",
+        name: Cow::Borrowed("Cursor"),
         detected: cursor_cfg.is_file() || cursor_dir.is_dir(),
         config_path: cursor_cfg,
         kind: agy_kind,
@@ -240,7 +350,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     targets.push(AgentTarget {
         id: "windsurf",
         canonical_name: "Windsurf",
-        name: "Windsurf",
+        name: Cow::Borrowed("Windsurf"),
         detected: windsurf_cfg.is_file() || windsurf_dir.is_dir(),
         config_path: windsurf_cfg,
         kind: agy_kind,
@@ -252,7 +362,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     targets.push(AgentTarget {
         id: "codex",
         canonical_name: "Codex CLI",
-        name: "Codex CLI",
+        name: Cow::Borrowed("Codex CLI"),
         detected: codex_cfg.is_file() || codex_dir.is_dir(),
         config_path: codex_cfg,
         kind: ConfigKind::TomlServers,
@@ -264,7 +374,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     targets.push(AgentTarget {
         id: "zcode",
         canonical_name: "ZCode",
-        name: "ZCode",
+        name: Cow::Borrowed("ZCode"),
         detected: zcode_cfg.is_file() || zcode_dir.is_dir(),
         config_path: zcode_cfg,
         kind: ConfigKind::JsonServers {
@@ -274,26 +384,16 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
         },
     });
 
-    // 8. DSH (%USERPROFILE%\.dsh\profiles\{web,tui,headless}\cordis.patch.yml)
-    let dsh_dir = homes.user_profile.join(".dsh");
-    let dsh_profiles = dsh_dir.join("profiles");
-    let dsh_specs = [("DSH", "web"), ("DSH TUI", "tui"), ("DSH Headless", "headless")];
-    let any_dsh_cfg = dsh_specs
-        .iter()
-        .any(|(_, p)| dsh_profiles.join(p).join("cordis.patch.yml").is_file());
-    for (name, profile) in dsh_specs {
-        let cfg = dsh_profiles.join(profile).join("cordis.patch.yml");
-        let detected = cfg.is_file() || (profile == "web" && dsh_dir.is_dir() && !any_dsh_cfg);
-        if cfg.is_file() || profile == "web" {
-            targets.push(AgentTarget {
-                id: "dsh",
-                canonical_name: "DSH",
-                name,
-                detected,
-                config_path: cfg,
-                kind: ConfigKind::DshCordisYaml,
-            });
-        }
+    // 8. DSH (%USERPROFILE%\.dsh\profiles\{web,desktop,tui,headless,*}\cordis.patch.yml)
+    for (name, cfg, detected) in discover_dsh_profiles(homes) {
+        targets.push(AgentTarget {
+            id: "dsh",
+            canonical_name: "DSH",
+            name,
+            detected,
+            config_path: cfg,
+            kind: ConfigKind::DshCordisYaml,
+        });
     }
 
     // 9. Grok (xAI: %USERPROFILE%\.grok\config.toml, same [mcp_servers.fastsh] TOML layout)
@@ -302,7 +402,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     targets.push(AgentTarget {
         id: "grok",
         canonical_name: "Grok",
-        name: "Grok",
+        name: Cow::Borrowed("Grok"),
         detected: grok_cfg.is_file() || grok_dir.is_dir(),
         config_path: grok_cfg,
         kind: ConfigKind::TomlServers,
@@ -314,7 +414,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     targets.push(AgentTarget {
         id: "hermes",
         canonical_name: "Hermes",
-        name: "Hermes",
+        name: Cow::Borrowed("Hermes"),
         detected: hermes_cfg.is_file() || hermes_dir.is_dir(),
         config_path: hermes_cfg,
         kind: ConfigKind::YamlMapServers {
@@ -334,7 +434,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     targets.push(AgentTarget {
         id: "opencode",
         canonical_name: "OpenCode",
-        name: "OpenCode",
+        name: Cow::Borrowed("OpenCode"),
         detected: opencode_cfg.is_file() || opencode_dir.is_dir(),
         config_path: opencode_cfg,
         kind: ConfigKind::JsonServers {
@@ -350,7 +450,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     targets.push(AgentTarget {
         id: "muse",
         canonical_name: "Muse",
-        name: "Muse",
+        name: Cow::Borrowed("Muse"),
         detected: muse_cfg.is_file() || muse_dir.is_dir(),
         config_path: muse_cfg,
         kind: ConfigKind::JsonServers {
@@ -366,7 +466,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     targets.push(AgentTarget {
         id: "pi",
         canonical_name: "Pi",
-        name: "Pi",
+        name: Cow::Borrowed("Pi"),
         detected: pi_cfg.is_file() || pi_dir.is_dir(),
         config_path: pi_cfg,
         kind: agy_kind,
@@ -957,9 +1057,7 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<HookTa
             detected: zcode_cfg.is_file() || zcode_dir.is_dir(),
         },
     ];
-    let dsh_profiles = homes.user_profile.join(".dsh").join("profiles");
-    for profile in ["web", "tui", "headless"] {
-        let cordis_path = dsh_profiles.join(profile).join("cordis.patch.yml");
+    for (_, cordis_path, _) in discover_dsh_profiles(homes) {
         let detected = targets
             .iter()
             .any(|t| t.detected && t.config_path == cordis_path);
@@ -1548,7 +1646,13 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
 
 fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
     if let Some(parent) = target_exe.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create {}: {e}{}",
+                parent.display(),
+                permission_denied_hint(&e, true)
+            )
+        })?;
     }
     let pid = std::process::id();
     let tmp_exe = target_exe.with_extension(format!("exe.tmp.{pid}"));
@@ -1556,13 +1660,22 @@ fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
     let _ = fs::remove_file(&tmp_exe);
     let _ = fs::remove_file(&old_exe);
 
-    fs::copy(source_exe, &tmp_exe)
-        .map_err(|e| format!("failed to copy to {}: {e}", tmp_exe.display()))?;
+    fs::copy(source_exe, &tmp_exe).map_err(|e| {
+        format!(
+            "failed to copy to {}: {e}{}",
+            tmp_exe.display(),
+            permission_denied_hint(&e, true)
+        )
+    })?;
 
     let moved_old = if target_exe.exists() {
         if let Err(e) = fs::rename(target_exe, &old_exe) {
             let _ = fs::remove_file(&tmp_exe);
-            return Err(format!("failed to rotate existing binary {}: {e}", target_exe.display()));
+            return Err(format!(
+                "failed to rotate existing binary {}: {e}{}",
+                target_exe.display(),
+                permission_denied_hint(&e, true)
+            ));
         }
         true
     } else {
@@ -1574,7 +1687,11 @@ fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
             let _ = fs::rename(&old_exe, target_exe);
         }
         let _ = fs::remove_file(&tmp_exe);
-        return Err(format!("failed to install {}: {e}", target_exe.display()));
+        return Err(format!(
+            "failed to install {}: {e}{}",
+            target_exe.display(),
+            permission_denied_hint(&e, true)
+        ));
     }
 
     if moved_old {
@@ -1860,8 +1977,13 @@ fn ensure_backup(path: &Path) -> Result<bool, String> {
     if bak_path.exists() {
         return Ok(false);
     }
-    fs::copy(path, &bak_path)
-        .map_err(|e| format!("backup failed ({}): {e}", bak_path.display()))?;
+    fs::copy(path, &bak_path).map_err(|e| {
+        format!(
+            "backup failed ({}): {e}{}",
+            bak_path.display(),
+            permission_denied_hint(&e, false)
+        )
+    })?;
     Ok(true)
 }
 
@@ -4235,5 +4357,69 @@ model:
         let _ = fs::remove_dir_all(&dry_base);
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&user_base);
+    }
+
+    #[test]
+    fn dsh_desktop_and_custom_profile_discovery_and_readonly_write() {
+        let (base, homes) = temp_homes("dsh_desktop_profiles");
+        let profiles_dir = homes.user_profile.join(".dsh").join("profiles");
+        let desktop_cfg = profiles_dir.join("desktop").join("cordis.patch.yml");
+        let custom_cfg = profiles_dir.join("work").join("cordis.patch.yml");
+        let diag_cfg = profiles_dir.join("desktop-diag").join("cordis.patch.yml");
+        let nm_cfg = profiles_dir.join("node_modules").join("cordis.patch.yml");
+        for p in [&desktop_cfg, &custom_cfg, &diag_cfg, &nm_cfg] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "[]\n").unwrap();
+        }
+        // 将 desktop 配置设为只读，验证 atomic_write_text 能安全处理只读位
+        let mut ro = fs::metadata(&desktop_cfg).unwrap().permissions();
+        ro.set_readonly(true);
+        fs::set_permissions(&desktop_cfg, ro).unwrap();
+
+        let src_exe = std::env::current_exe().unwrap();
+        let out = run_install_with_options(
+            &homes,
+            &src_exe,
+            &InstallOptions {
+                dry_run: false,
+                root: None,
+                with_rules: true,
+                no_hooks: false,
+                soft_rules: false,
+                agents: &["dsh".to_string()],
+                in_place: true,
+            },
+        )
+        .unwrap();
+        assert!(out.contains("DSH Desktop"), "out: {out}");
+        assert!(out.contains("DSH (work)"), "out: {out}");
+        assert!(!out.contains("desktop-diag"), "out: {out}");
+        assert!(!out.contains("node_modules"), "out: {out}");
+
+        for p in [&desktop_cfg, &custom_cfg] {
+            let txt = fs::read_to_string(p).unwrap();
+            assert!(txt.contains(DSH_MCP_START), "{txt}");
+            assert!(txt.contains(DSH_HOOK_START), "{txt}");
+            assert!(dsh_guard_path(p).is_file());
+        }
+        // 诊断目录与 node_modules 保持原样不被污染
+        assert_eq!(fs::read_to_string(&diag_cfg).unwrap(), "[]\n");
+        assert_eq!(fs::read_to_string(&nm_cfg).unwrap(), "[]\n");
+
+        // 卸载时同步清理 desktop 与自定义 profile
+        let un = run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(un.contains("DSH Desktop"), "un: {un}");
+        for p in [&desktop_cfg, &custom_cfg] {
+            assert!(!dsh_guard_path(p).exists());
+            let after = fs::read_to_string(p).unwrap();
+            assert!(!after.contains("mcp-fastsh"), "{after}");
+        }
+
+        // 权限被拒提示校验
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(permission_denied_hint(&denied, true).contains("--in-place"));
+        assert!(permission_denied_hint(&denied, false).contains("Controlled Folder Access"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

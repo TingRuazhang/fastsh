@@ -340,7 +340,17 @@ fn resolve_mcp_client_with_env(
     if has_prefix("ZCODE_") {
         return "zcode".to_string();
     }
-    if has_prefix("DSH_") {
+    if has_prefix("DSH_")
+        || has_prefix("CORDIS_")
+        || has_prefix("DEEPSEEK_HARNESS")
+        || vars.iter().any(|(_, v)| {
+            let low = v.to_ascii_lowercase();
+            low.contains("deepseek harness")
+                || low.contains("dsh desktop")
+                || low.contains("\\.dsh\\")
+                || low.contains("/.dsh/")
+        })
+    {
         return "dsh".to_string();
     }
     if has_prefix("GROK_") {
@@ -396,8 +406,21 @@ pub fn normalize_client(raw: &str) -> String {
     if low == "dsh"
         || low.starts_with("dsh-")
         || low.starts_with("dsh_")
+        || low.starts_with("dsh ")
+        || low.starts_with("dsh/")
+        || low.starts_with("dsh.")
+        || low.contains("dsh-mcp")
+        || low.contains("dsh_mcp")
+        || low.contains("@deepseek-ai/dsh")
         || low.contains("deepseek harness")
         || low.contains("deepseek-harness")
+        || low.contains("deepseek_harness")
+        || low.contains("deepseek-desktop")
+        || low.contains("deepseek desktop")
+        || low == "cordis"
+        || low.starts_with("cordis-")
+        || low.starts_with("cordis_")
+        || low.contains("@deepseek-ai/cordis")
     {
         return "dsh".to_string();
     }
@@ -1807,6 +1830,24 @@ mod tests {
 
         let dsh_env = vec![("DSH_HOME".to_string(), "C:\\Users\\demo\\.dsh".to_string())];
         assert_eq!(resolve_mcp_client_with_env("", dsh_env), "dsh");
+
+        // DSH 各类 clientInfo 名称与 scrubbedParentEnv 下 PATH 特征回退识别
+        for name in [
+            "dsh-mcp-client",
+            "dsh-mcp-probe",
+            "DSH Desktop",
+            "@deepseek-ai/dsh-mcp-client",
+            "DeepSeek Harness",
+            "deepseek-desktop",
+            "cordis-mcp",
+        ] {
+            assert_eq!(normalize_client(name), "dsh", "name={name}");
+        }
+        let dsh_path_env = vec![(
+            "PATH".to_string(),
+            r"D:\Users\demo\AppData\Local\Programs\DeepSeek Harness\resources\runtime\bin;C:\Windows\System32".to_string(),
+        )];
+        assert_eq!(resolve_mcp_client_with_env("mcp-client", dsh_path_env), "dsh");
 
         assert_eq!(normalize_client("grok-cli"), "grok");
         assert_eq!(normalize_client("hermes-agent"), "hermes");

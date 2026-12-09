@@ -266,12 +266,37 @@ pub fn global() -> &'static WorkspaceCache {
 }
 
 thread_local! { static LRU_KEY_SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }
+/// 将路径规范化为大小写不敏感、统一反斜杠且消除冗余 `.` 分段的缓存键。
+///
+/// 避免目录遍历产出的 `C:\dir\.\file` 与 `put_tree` 规范化后的 `C:\dir\file`
+/// 因键名不一致导致二次热搜出现 100% LRU 未命中。
 fn lru_key_into(p: &Path, buf: &mut String) {
     buf.clear();
     let s = p.to_string_lossy();
-    let (prefix, raw) = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") { ("\\\\", unc) } else { ("", s.strip_prefix(r"\\?\").unwrap_or(&s)) };
+    let (prefix, raw) = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        ("\\\\", unc)
+    } else if let Some(verbatim) = s.strip_prefix(r"\\?\") {
+        ("", verbatim)
+    } else if let Some(unc) = s.strip_prefix(r"\\").or_else(|| s.strip_prefix("//")) {
+        ("\\\\", unc)
+    } else {
+        ("", s.as_ref())
+    };
     buf.push_str(prefix);
-    buf.extend(raw.chars().map(|c| if c == '/' { '\\' } else { c.to_ascii_lowercase() }));
+    let mut first = true;
+    for seg in raw.split(['\\', '/']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if !first {
+            buf.push('\\');
+        }
+        first = false;
+        buf.extend(seg.chars().map(|c| c.to_ascii_lowercase()));
+    }
+    if buf.len() == 2 && buf.as_bytes()[1] == b':' {
+        buf.push('\\');
+    }
 }
 fn lru_key(p: &Path) -> String { let mut buf = String::new(); lru_key_into(p, &mut buf); buf }
 fn with_lru_key<T>(p: &Path, f: impl FnOnce(&str) -> T) -> T {
@@ -917,6 +942,14 @@ mod tests {
         assert_eq!(
             lru_key(Path::new(r"\\?\F:\Repos\Fastsh\SRC\Main.rs")),
             r"f:\repos\fastsh\src\main.rs"
+        );
+        assert_eq!(
+            lru_key(Path::new(r"C:\tmp\bench\.\file_0000.txt")),
+            r"c:\tmp\bench\file_0000.txt"
+        );
+        assert_eq!(
+            lru_key(Path::new(r"D:/A200资料/贝尔触摸屏/./测试.txt")),
+            r"d:\a200资料\贝尔触摸屏\测试.txt"
         );
 
         let mut lru = ContentLru::new(10);

@@ -76,6 +76,16 @@ AI 助手不再为每次调用重开 Windows 终端外壳，而是直接向一�
 
 在完整同步上游 `v1.3.0`（含多语言 Web 看板、错误块优先日志压缩、`CaseMode` 统一和 `Pi` 客户端支持）的基础上，本仓库新增了以下实用改进：
 
+- **多文件搜索冷/热态引擎大提速：** 目录遍历与多核文件搜索解耦为流水线并行（解决平铺 2000 文件单目录退化为单线程的瓶颈），引入 SIMD 整块快速预过滤、8 KB 二进制早退、线程局部复用读缓冲与大文件同句柄零二次打开，并修复 `\.` 缓存键错位导致的二次热搜未命中问题；单次 CLI `fastsh run` 自动跳过无用的 `DirWatcher` 与缓存复制（实测 2000 小文件冷态提速至 `30–45 ms`，二次热搜压至 `2–3 ms`，较旧版热态快 `15–20×`）。
+- **`rg` / `fd` / `grep` / `ls` / `date` 自描述与生态补全：**
+  - 新增零外部依赖内置 `date` 命令（支持 `-u`/`--utc`、`+FORMAT`、`-I`/`--iso-8601`、`-R`、`-d @EPOCH`、`--help`）；
+  - `rg`、`fd`、`grep`、`ls` 原生支持 `--help` 与 `--version`，`rg` 补齐 `--iglob`、`-T`/`--type-not`、`-L`/`--follow`、`--files-without-match`、`-j`/`--threads`、`--max-filesize` 等高频参数；
+  - 遇到内置未覆盖的复杂 ripgrep / `fd` 语法时（未开启 `--root` 沙箱）自动透明回退到 `PATH` 上的外部 `rg.exe` / `fd.exe`，否则给出清晰指引。
+- **`fd` 标准语法与显式 `--search-path` 消歧：** 严格保留 `fd <pattern> [paths...]` 标准语义（`.` 永远作为正则通配 pattern，彻底修复 `fd -t f . <dir>` 误扫当前工作目录的越界问题），新增标准 `--search-path` / `--path` 标志支持无歧义多目录搜索，同时兼容 `--` 分隔符与显式目录参数。
+- **DSH Desktop 自动发现、客户端识别与 Windows 路径/权限加固：**
+  - `fastsh install` 与 `uninstall` 自动发现 `~/.dsh/profiles/desktop/cordis.patch.yml` 及其他自定义 profile（不再写死仅 `web`/`tui`/`headless`，跳过 `node_modules` 与 `*-diag`）；
+  - 增强 MCP 客户端识别，全面覆盖 `DSH Desktop`、`dsh-mcp-client`、`DeepSeek Harness`、`cordis` 及 `PATH` 特征回退，确保 `fastsh stats` 准确归入 `DSH`；
+  - 内嵌 Windows Application Manifest（`longPathAware` + `UTF-8` activeCodePage），修复双引号末尾反斜杠中文路径（如 `"C:\中文\"`）与相对反斜杠路径（`.\中文\子目录`）预处理，并为 `install` 遇 `os error 5` 提供只读属性处理与受控文件夹访问排查提示。
 - **Windows 非 UTF-8 控制台输出自动无损解码：** 自动识别本机 Windows OEM/ANSI 代码页（如中文系统 CP936 -> GB18030，可用 `FASTSH_CONSOLE_ENCODING` 覆写），对 `cmd`/`ver`/`ipconfig` 等原生控制台子进程输出与 `session` 按行容错转码为 UTF-8，彻底根治 `U+FFFD` 乱码；合法 UTF-8 与二进制流保持零拷贝。
 - **确定性 `fail_fast`、CLI `batch --stdin` DAG 与 `--root` 管道退出码保护：** 无 DAG 批处理开启 `fail_fast` 且未指定并发度时按序执行并立即截断后续命令；CLI `batch --stdin` 原生支持 `id`/`after`/`after_any` DAG 与 `--fail-fast`，并严格拒绝未知字段；管道中任一环节触发 `--root` 越界拒绝时强制保留非零退出码。
 - **简单命令快路径提速：** 针对常见简单内置命令跳过冗余的 Shell 管道与目录遍历，进一步压低单条与并发执行延迟。
@@ -86,7 +96,6 @@ AI 助手不再为每次调用重开 Windows 终端外壳，而是直接向一�
   - `Markdown`（`.md` / `.mdx` / `.markdown`，自动跳过 ```` ``` ```` 和 `~~~` 代码块内的 `#` 注释）与 `TOML`（`.toml` 节标题）；
   - `C#`（`.cs` 命名空间、类、接口、委托与成员方法）、`PowerShell`（`.ps1` / `.psm1` / `.psd1` 函数与类）与 `YAML` 顶层键；
   - 增强嵌入式 `C/C++`（`typedef struct/enum/union`、多行函数签名、有展开体的 `#define` 常量与函数宏，跳过头文件保护宏）。
-- **`fd` 多目录位置参数兼容：** 支持直接传入多个目录（如 `fd -t f src docs`）或带过滤条件的显式目录（如 `fd -e rs src/`），同时完整保留标准 `fd <pattern> [paths...]` 语法。
 - **更精细可控的 `install` 选项：**
   - `--agent <id>`（可重复）：仅配置指定客户端（如 `--agent antigravity`、`--agent codex`、`--agent pi`），不触碰电脑上其他 AI 工具；
   - `--soft-rules`：写入“只读优先 + 防 10 KB 落盘 + 写操作保留原生沙箱终端”的温和规则，并自动跳过 `PreToolUse` 强制拦截钩子；

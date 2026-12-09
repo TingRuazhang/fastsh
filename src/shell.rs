@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -28,9 +28,9 @@ use ignore::{WalkBuilder, WalkState};
 
 use crate::builtins_code::{JqCommand, OutlineCommand, SliceCommand};
 use crate::builtins_text::{
-    AwkCommand, CompactCommand, CutCommand, DuCommand, EnvCommand, FoldCommand, NlCommand,
-    PathUtilCommand, PathUtilKind, PrintfCommand, StatCommand, TeeCommand, TouchCommand, TrCommand,
-    WhichCommand, XargsCommand,
+    AwkCommand, CompactCommand, CutCommand, DateCommand, DuCommand, EnvCommand, FoldCommand,
+    NlCommand, PathUtilCommand, PathUtilKind, PrintfCommand, StatCommand, TeeCommand, TouchCommand,
+    TrCommand, WhichCommand, XargsCommand,
 };
 use crate::diff::{self, DiffOp};
 use crate::encoding::{
@@ -310,14 +310,27 @@ pub fn normalize_windows_path(raw: &str) -> PathBuf {
     PathBuf::from(trimmed.replace('/', "\\"))
 }
 
-/// Canonicalizes an existing path and strips the Windows `\\?\` verbatim prefix.
+/// Canonicalizes an existing path and strips the Windows `\\?\` verbatim prefix
+/// when the resulting path fits safely below `MAX_PATH` (260 UTF-16 code units).
+///
+/// 对接近或超过 260 字符的超长路径保留 `\\?\` 前缀，避免未开启系统全局长路径的
+/// Windows 主机在后续 `fs::metadata` / `File::open` 时报 `os error 2/3`。
 pub fn canonicalize_clean(path: &Path) -> io::Result<PathBuf> {
     let canon = fs::canonicalize(path)?;
     let s = canon.to_string_lossy();
     if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
-        Ok(PathBuf::from(format!(r"\\{stripped}")))
+        let candidate = format!(r"\\{stripped}");
+        if candidate.encode_utf16().count() < 248 {
+            Ok(PathBuf::from(candidate))
+        } else {
+            Ok(canon)
+        }
     } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
-        Ok(PathBuf::from(stripped))
+        if stripped.encode_utf16().count() < 248 {
+            Ok(PathBuf::from(stripped))
+        } else {
+            Ok(canon)
+        }
     } else {
         Ok(canon)
     }
@@ -466,7 +479,12 @@ pub fn resolve_cwd(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
 
 pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {
     use std::path::Component;
-    let p = normalize_windows_path(raw);
+    let trimmed = raw.trim();
+    // 直接返回规范化前的 cwd，避免拼出冗余的 `cwd\.` 干扰缓存键与遍历路径
+    if trimmed == "." {
+        return cwd.to_path_buf();
+    }
+    let p = normalize_windows_path(trimmed);
     if p.is_absolute() || matches!(p.components().next(), Some(Component::Prefix(_))) {
         p
     } else {
@@ -556,7 +574,9 @@ pub fn preprocess_command(cmd: &str) -> String {
 
         // Convert `F:\foo\bar` outside single quotes to `F:/foo/bar` so POSIX parser
         // does not strip backslashes as escape sequences. Inside double quotes, continue
-        // across spaces and parentheses until the closing `"` or newline.
+        // across spaces and parentheses until the closing `"` or newline; a trailing `\`
+        // directly before `"` inside a Windows path (e.g. `"C:\中文\"`) is normalized to `/`
+        // so it does not escape the closing quote.
         if at_boundary
             && ch.is_ascii_alphabetic()
             && i + 2 < bytes.len()
@@ -570,10 +590,57 @@ pub fn preprocess_command(cmd: &str) -> String {
             i += 3;
             while i < bytes.len() {
                 let next = cmd[i..].chars().next().unwrap();
+                if in_double_quote && next == '\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    out.push('/');
+                    i += 1;
+                    break;
+                }
                 let stop = if in_double_quote {
-                    if next == '\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                        break;
-                    }
+                    matches!(next, '"' | '\n' | '\r')
+                } else {
+                    matches!(next, ' ' | '\t' | '\n' | '\r' | '|' | '&' | ';' | '>' | '<' | ')' | '"' | '\'')
+                };
+                if stop {
+                    break;
+                }
+                if next == '\\' {
+                    out.push('/');
+                } else {
+                    out.push(next);
+                }
+                i += next.len_utf8();
+            }
+            continue;
+        }
+
+        // Convert relative Windows backslash paths (`.\foo\bar` / `..\foo\bar`) at token
+        // boundaries outside single quotes to POSIX slashes so backslashes are not stripped.
+        let rel_win_prefix_len = if at_boundary && ch == '.' {
+            if bytes[i..].starts_with(b".\\") {
+                Some(2usize)
+            } else if bytes[i..].starts_with(b"..\\") {
+                Some(3usize)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(plen) = rel_win_prefix_len {
+            if plen == 2 {
+                out.push_str("./");
+            } else {
+                out.push_str("../");
+            }
+            i += plen;
+            while i < bytes.len() {
+                let next = cmd[i..].chars().next().unwrap();
+                if in_double_quote && next == '\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    out.push('/');
+                    i += 1;
+                    break;
+                }
+                let stop = if in_double_quote {
                     matches!(next, '"' | '\n' | '\r')
                 } else {
                     matches!(next, ' ' | '\t' | '\n' | '\r' | '|' | '&' | ';' | '>' | '<' | ')' | '"' | '\'')
@@ -609,6 +676,7 @@ pub fn is_builtin_name(name: &str) -> bool {
             | "compact"
             | "cp"
             | "cut"
+            | "date"
             | "diff"
             | "dirname"
             | "du"
@@ -1081,6 +1149,7 @@ fn build_custom_commands(
     map.insert("touch".to_string(), Rc::new(TouchCommand { ctx: ctx.clone() }));
     map.insert("printf".to_string(), Rc::new(PrintfCommand { stats: ctx.stats.clone() }));
     map.insert("which".to_string(), Rc::new(WhichCommand { stats: ctx.stats.clone() }));
+    map.insert("date".to_string(), Rc::new(DateCommand { stats: ctx.stats.clone() }));
     map.insert("env".to_string(), Rc::new(EnvCommand { ctx: ctx.clone() }));
     map.insert("fold".to_string(), Rc::new(FoldCommand { ctx: ctx.clone() }));
     map.insert("compact".to_string(), Rc::new(CompactCommand { ctx: ctx.clone() }));
@@ -1652,7 +1721,7 @@ async fn run_command_with_root_and_env(
 fn is_fast_builtin(name: &str) -> bool {
     matches!(
         name,
-        "awk" | "basename" | "cat" | "compact" | "cut" | "diff" | "dirname" | "du" | "echo" | "fd"
+        "awk" | "basename" | "cat" | "compact" | "cut" | "date" | "diff" | "dirname" | "du" | "echo" | "fd"
             | "fold" | "grep" | "head" | "iconv" | "jq" | "ls" | "nl" | "outline" | "printf" | "pwd"
             | "realpath" | "rg" | "sed" | "slice" | "sort" | "stat" | "tail" | "tr" | "true"
             | "false" | ":" | "uniq" | "wc"
@@ -1662,7 +1731,7 @@ fn is_fast_builtin(name: &str) -> bool {
 fn is_instant_builtin(name: &str) -> bool {
     matches!(
         name,
-        "echo" | "true" | "false" | ":" | "pwd" | "basename" | "dirname" | "realpath"
+        "echo" | "true" | "false" | ":" | "pwd" | "basename" | "dirname" | "realpath" | "date"
     )
 }
 
@@ -2618,6 +2687,260 @@ impl CaseMode {
     }
 }
 
+const RG_BUILTIN_HELP: &str = r#"fastsh built-in rg (ripgrep-compatible in-process searcher)
+
+USAGE:
+    rg [OPTIONS] PATTERN [PATH ...]
+    rg --files [OPTIONS] [PATH ...]
+
+SUPPORTED OPTIONS:
+    -i, --ignore-case          Case-insensitive search
+    -S, --smart-case           Smart case (insensitive unless pattern has uppercase)
+    -s, --case-sensitive       Case-sensitive search
+    -F, --fixed-strings        Treat pattern as literal string
+    -w, --word-regexp          Only match whole words
+    -v, --invert-match         Invert matching
+    -n, --line-number          Show line numbers (default)
+    -N, --no-line-number       Suppress line numbers
+    -l, --files-with-matches   Print only paths with at least one match
+        --files-without-match  Print only paths with zero matches
+    -c, --count                Print count of matching lines per file
+        --counts               Print tab-separated per-pattern hit counts
+        --files                List files that would be searched
+    -q, --quiet                Suppress output; exit 0 on first match
+    -o, --only-matching        Print only matched parts of a line
+    -H, --with-filename        Always print file path prefix
+    -I, --no-filename          Suppress file path prefix
+    -e, --regexp PATTERN       Specify pattern (repeatable)
+    -g, --glob GLOB            Include/exclude files matching glob (! to exclude)
+        --iglob GLOB           Case-insensitive glob filter
+    -t, --type TYPE            Only search files matching TYPE (e.g. rust, py, js)
+    -T, --type-not TYPE        Exclude files matching TYPE
+    -m, --max-count NUM        Limit matches per file
+    -A/-B/-C NUM               After / before / both context lines
+    -., --hidden               Search hidden files and directories
+    -u, --no-ignore            Do not respect .gitignore / .ignore rules
+    -L, --follow               Follow symbolic links
+    -a, --text                 Search binary files as if they were text
+    -E, --encoding ENC         Specify text encoding (auto, none, utf-8, gbk, ...)
+    -j, --threads NUM          Limit concurrent worker threads
+        --max-depth NUM        Limit directory traversal depth
+        --max-filesize SIZE    Skip files larger than SIZE (e.g. 512K, 2M)
+    -V, --version              Print version info
+    -h, --help                 Print this help text
+
+NOTE:
+    Unsupported advanced ripgrep flags (such as -P/--pcre2, -U/--multiline, --json)
+    automatically fall back to an external `rg.exe` on PATH when `--root` is not set.
+"#;
+
+const FD_BUILTIN_HELP: &str = r#"fastsh built-in fd (fast in-process file finder)
+
+USAGE:
+    fd [OPTIONS] [PATTERN] [PATH ...]
+    fd [OPTIONS] --search-path PATH [--search-path PATH ...] [PATTERN]
+
+SUPPORTED OPTIONS:
+    -H, --hidden               Include hidden files and directories
+    -I, --no-ignore            Do not respect .gitignore / .ignore rules
+    -i, --ignore-case          Case-insensitive matching
+    -s, --case-sensitive       Case-sensitive matching
+    -F, --fixed-strings        Treat pattern as literal substring
+    -g, --glob                 Match pattern as glob
+    -p, --full-path            Match against full relative path
+    -a, --absolute-path        Print absolute paths
+    -0, --print0               Separate results with NUL
+    -L, --follow               Follow symbolic links
+    -e, --extension EXT        Filter by file extension (repeatable)
+    -t, --type TYPE            Filter by entry type: f (file), d (dir), l (symlink)
+    -d, --max-depth NUM        Maximum search depth
+    -E, --exclude GLOB         Exclude entries matching glob (repeatable)
+        --search-path, --path  Explicit search directory (repeatable, disambiguates multi-root)
+    -V, --version              Print version info
+    -h, --help                 Print this help text
+
+NOTE:
+    Standard `fd <pattern> [paths...]` semantics apply (e.g. `fd -t f . proj` searches
+    only inside `proj`). Unsupported advanced flags automatically fall back to external
+    `fd.exe` on PATH when `--root` is not set.
+"#;
+
+const GREP_BUILTIN_HELP: &str = r#"fastsh built-in grep (in-process POSIX/ERE grep)
+
+USAGE:
+    grep [OPTIONS] PATTERN [PATH ...]
+
+COMMON OPTIONS:
+    -i, --ignore-case      Case-insensitive matching
+    -F, --fixed-strings    Literal substring matching
+    -w, --word-regexp      Match whole words only
+    -v, --invert-match     Select non-matching lines
+    -n, --line-number      Prefix output with line numbers
+    -l, --files-with-matches Print only matching filenames
+    -c, --count            Print matching line count per file
+    -q, --quiet            Suppress normal output
+    -o, --only-matching    Print only matched substrings
+    -H / -h                Always / never print filename prefix
+    -A/-B/-C NUM           Context lines around matches
+    -e PATTERN             Additional pattern (repeatable)
+    -r, -R                 Recursive directory search
+    -a, --text             Process binary files as text
+"#;
+
+const LS_BUILTIN_HELP: &str = r#"fastsh built-in ls (in-process directory lister)
+
+USAGE:
+    ls [OPTIONS] [PATH ...]
+
+SUPPORTED OPTIONS:
+    -a       Show hidden entries including . and ..
+    -A       Show hidden entries excluding . and ..
+    -l       Long listing format
+    -1       One entry per line
+    -h       Human-readable file sizes (with -l)
+    -R       List subdirectories recursively
+    -r       Reverse sort order
+    -S       Sort by file size
+    -t       Sort by modification time
+    -d       List directories themselves, not their contents
+    -F       Append indicator (/) to directories
+    --help   Print this help text
+"#;
+
+/// 解析 `--max-filesize` 的字节大小参数（支持 `K`/`M`/`G` 及可选 `B` 后缀，如 `512K`、`2M`）。
+fn parse_filesize_bytes(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("empty filesize".to_string());
+    }
+    let upper = s.to_ascii_uppercase();
+    let trimmed = upper.strip_suffix('B').unwrap_or(&upper);
+    let (num_part, mul): (&str, u64) = if let Some(v) = trimmed.strip_suffix('K') {
+        (v, 1024)
+    } else if let Some(v) = trimmed.strip_suffix('M') {
+        (v, 1024 * 1024)
+    } else if let Some(v) = trimmed.strip_suffix('G') {
+        (v, 1024 * 1024 * 1024)
+    } else {
+        (trimmed, 1)
+    };
+    let n: u64 = num_part
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid max-filesize '{raw}'"))?;
+    n.checked_mul(mul)
+        .ok_or_else(|| format!("max-filesize overflow '{raw}'"))
+}
+
+#[inline]
+fn has_utf16_bom(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])
+}
+
+/// 判定文件前 8 KB 是否应按二进制跳过：排除 UTF-16 BOM 及显式/回退 UTF-16 编码，
+/// 避免把 UTF-16 文本中合法的高位 0x00 字节误判为二进制文件。
+#[inline]
+fn is_non_text_binary_prefix(
+    prefix: &[u8],
+    encoding_mode: EncodingMode,
+    fallback_enc: Option<&'static encoding_rs::Encoding>,
+) -> bool {
+    if encoding_mode.bom_sniffing() && has_utf16_bom(prefix) {
+        return false;
+    }
+    if let EncodingMode::Explicit(enc) = encoding_mode {
+        if enc == encoding_rs::UTF_16LE || enc == encoding_rs::UTF_16BE {
+            return false;
+        }
+    }
+    if encoding_mode == EncodingMode::Auto
+        && fallback_enc
+            .is_some_and(|enc| enc == encoding_rs::UTF_16LE || enc == encoding_rs::UTF_16BE)
+    {
+        return false;
+    }
+    memchr::memchr(0, prefix).is_some()
+}
+
+fn read_up_to_slice<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+type SearchCommandResult = Result<(i32, String, String), (i32, String)>;
+
+/// 当内置 `rg` 或 `fd` 遇到暂未实现的复杂标志时，尝试透明回退到系统 PATH 上的外部原生二进制。
+///
+/// 处于 `--root` 沙箱模式时严禁放行外部进程；同时比对规范化路径以防回退到 `fastsh.exe` 自身造成递归。
+fn try_external_tool_fallback(
+    cmd_name: &str,
+    args: &[String],
+    cwd: &Path,
+    stdin: Option<ShellPipeReader>,
+    env: Option<&HashMap<OsString, OsString>>,
+    ctx: &ExecCtx,
+) -> Option<SearchCommandResult> {
+    if ctx.root.is_some() {
+        return None;
+    }
+    let env_owned: HashMap<OsString, OsString> = match env {
+        Some(map) if !map.is_empty() => map.clone(),
+        _ => runner_win::cached_process_env(),
+    };
+    let exe = runner_win::resolve_executable(OsStr::new(cmd_name), cwd, &env_owned).ok()?;
+    if let (Ok(cur), Ok(target)) = (
+        std::env::current_exe().and_then(|p| canonicalize_clean(&p)),
+        canonicalize_clean(&exe),
+    ) {
+        if cur.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy()) {
+            return None;
+        }
+    }
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let stdin_opt = stdin.map(PipeReadAdapter);
+    match runner_win::run_external(
+        &exe,
+        &os_args,
+        cwd,
+        &env_owned,
+        stdin_opt,
+        None,
+        &ctx.stats.abort_flag,
+        ctx.abort_event.as_deref(),
+    ) {
+        Ok(ext) => {
+            ctx.stats.used_external.store(true, Ordering::Relaxed);
+            if ext.reaped_helpers > 0 {
+                ctx.stats
+                    .reaped_helpers
+                    .fetch_add(ext.reaped_helpers, Ordering::Relaxed);
+            }
+            if ext.timed_out {
+                ctx.stats.timed_out.store(true, Ordering::Relaxed);
+            }
+            let out_bytes = crate::encoding::transcode_console_bytes_if_text(&ext.stdout);
+            let err_bytes = crate::encoding::transcode_console_bytes_if_text(&ext.stderr);
+            Some(Ok((
+                ext.exit_code,
+                String::from_utf8_lossy(&out_bytes).into_owned(),
+                String::from_utf8_lossy(&err_bytes).into_owned(),
+            )))
+        }
+        Err(e) => Some(Err((
+            2,
+            format!("{cmd_name}: fallback execution failed: {e}"),
+        ))),
+    }
+}
+
 fn run_search_sync(
     is_rg: bool,
     args: &[String],
@@ -2628,28 +2951,36 @@ fn run_search_sync(
 ) -> Result<(i32, String, String), (i32, String)> {
     let stats = &ctx.stats;
     let cmd_name = if is_rg { "rg" } else { "grep" };
+    if is_rg && args.len() == 1 && matches!(args[0].as_str(), "-h" | "--help") {
+        return Ok((0, RG_BUILTIN_HELP.to_string(), String::new()));
+    }
     let mut case_mode = CaseMode::Sensitive;
     let mut fixed_strings = false;
     let mut word_regexp = false;
     let mut invert_match = false;
     let mut show_line_numbers: Option<bool> = None;
     let mut files_with_matches = false;
+    let mut files_without_match = false;
     let mut count_only = false;
     let mut per_pattern_counts = false;
     let mut files_mode = false;
     let mut quiet = false;
     let mut only_matching = false;
     let mut text_mode = false;
+    let mut follow_links = false;
     let mut encoding_mode = EncodingMode::Auto;
     let mut hidden = !is_rg;
     let mut no_ignore = !is_rg;
     let mut force_heading: Option<bool> = None;
     let mut max_count: Option<u64> = None;
     let mut max_depth: Option<usize> = None;
+    let mut max_filesize: Option<u64> = None;
+    let mut threads_override: Option<usize> = None;
     let mut before_ctx: usize = 0;
     let mut after_ctx: usize = 0;
-    let mut globs: Vec<(bool, Pattern)> = Vec::new();
+    let mut globs: Vec<GlobRule> = Vec::new();
     let mut types: Vec<String> = Vec::new();
+    let mut types_not: Vec<String> = Vec::new();
     let mut patterns: Vec<String> = Vec::new();
     let mut positional: Vec<String> = Vec::new();
     let mut after_dashdash = false;
@@ -2664,6 +2995,20 @@ fn run_search_sync(
         }
         if !after_dashdash && arg.starts_with("--") {
             match arg.as_str() {
+                "--help" => {
+                    return Ok((
+                        0,
+                        if is_rg { RG_BUILTIN_HELP } else { GREP_BUILTIN_HELP }.to_string(),
+                        String::new(),
+                    ));
+                }
+                "--version" => {
+                    return Ok((
+                        0,
+                        format!("fastsh built-in {cmd_name} {}\n", env!("CARGO_PKG_VERSION")),
+                        String::new(),
+                    ));
+                }
                 "--ignore-case" => case_mode = CaseMode::Insensitive,
                 "--smart-case" => case_mode = CaseMode::Smart,
                 "--case-sensitive" => case_mode = CaseMode::Sensitive,
@@ -2673,6 +3018,7 @@ fn run_search_sync(
                 "--line-number" => show_line_numbers = Some(true),
                 "--no-line-number" => show_line_numbers = Some(false),
                 "--files-with-matches" => files_with_matches = true,
+                "--files-without-match" => files_without_match = true,
                 "--count" => count_only = true,
                 "--counts" => per_pattern_counts = true,
                 "--files" => files_mode = true,
@@ -2682,7 +3028,10 @@ fn run_search_sync(
                 "--no-ignore" => no_ignore = true,
                 "--with-filename" => force_heading = Some(true),
                 "--no-filename" => force_heading = Some(false),
-                "--no-ignore-vcs" => no_ignore = true,
+                "--no-ignore-vcs" | "--no-ignore-dot" | "--no-ignore-global" | "--no-ignore-parent" => {
+                    no_ignore = true
+                }
+                "--follow" => follow_links = true,
                 "--sort" => {
                     if args.get(i + 1).is_some_and(|v| !v.starts_with('-')) {
                         i += 1;
@@ -2690,17 +3039,28 @@ fn run_search_sync(
                 }
                 "--text" => text_mode = true,
                 "--recursive" | "--extended-regexp" | "--no-heading" | "--heading" | "--column"
-                | "--stats" | "--color" => {}
+                | "--stats" | "--color" | "--crlf" | "--mmap" | "--no-mmap" | "--no-messages"
+                | "--one-file-system" | "--line-buffered" | "--trim" | "--no-config" | "--vimgrep" => {}
                 s if s.starts_with("--color=") || s.starts_with("--sort=") => {}
                 "--glob" => {
                     i += 1;
                     let g = args.get(i).ok_or((2, format!("{cmd_name}: --glob requires a value")))?;
-                    push_glob(&mut globs, g)?;
+                    push_glob(&mut globs, g, false)?;
+                }
+                "--iglob" => {
+                    i += 1;
+                    let g = args.get(i).ok_or((2, format!("{cmd_name}: --iglob requires a value")))?;
+                    push_glob(&mut globs, g, true)?;
                 }
                 "--type" => {
                     i += 1;
                     let t = args.get(i).ok_or((2, format!("{cmd_name}: --type requires a value")))?;
                     types.push(t.to_ascii_lowercase());
+                }
+                "--type-not" => {
+                    i += 1;
+                    let t = args.get(i).ok_or((2, format!("{cmd_name}: --type-not requires a value")))?;
+                    types_not.push(t.to_ascii_lowercase());
                 }
                 "--max-count" => {
                     i += 1;
@@ -2711,6 +3071,16 @@ fn run_search_sync(
                     i += 1;
                     let v = args.get(i).ok_or((2, format!("{cmd_name}: --max-depth requires a number")))?;
                     max_depth = Some(v.parse().map_err(|_| (2, format!("{cmd_name}: invalid max-depth '{v}'")))?);
+                }
+                "--max-filesize" => {
+                    i += 1;
+                    let v = args.get(i).ok_or((2, format!("{cmd_name}: --max-filesize requires a value")))?;
+                    max_filesize = Some(parse_filesize_bytes(v).map_err(|e| (2, format!("{cmd_name}: {e}")))?);
+                }
+                "--threads" => {
+                    i += 1;
+                    let v = args.get(i).ok_or((2, format!("{cmd_name}: --threads requires a number")))?;
+                    threads_override = Some(v.parse().map_err(|_| (2, format!("{cmd_name}: invalid threads '{v}'")))?);
                 }
                 "--before-context" => {
                     i += 1;
@@ -2746,15 +3116,36 @@ fn run_search_sync(
                     encoding_mode =
                         resolve_encoding_mode(&s[11..]).map_err(|e| (2, format!("{cmd_name}: {e}")))?;
                 }
-                s if s.starts_with("--glob=") => push_glob(&mut globs, &s[7..])?,
+                s if s.starts_with("--glob=") => push_glob(&mut globs, &s[7..], false)?,
+                s if s.starts_with("--iglob=") => push_glob(&mut globs, &s[8..], true)?,
                 s if s.starts_with("--type=") => types.push(s[7..].to_ascii_lowercase()),
+                s if s.starts_with("--type-not=") => types_not.push(s[11..].to_ascii_lowercase()),
                 s if s.starts_with("--max-count=") => {
                     max_count = Some(s[12..].parse().map_err(|_| (2, format!("{cmd_name}: invalid max-count")))?);
                 }
                 s if s.starts_with("--max-depth=") => {
                     max_depth = Some(s[12..].parse().map_err(|_| (2, format!("{cmd_name}: invalid max-depth")))?);
                 }
-                _ => return Err((2, format!("{cmd_name}: unsupported flag '{arg}'"))),
+                s if s.starts_with("--max-filesize=") => {
+                    max_filesize = Some(parse_filesize_bytes(&s[15..]).map_err(|e| (2, format!("{cmd_name}: {e}")))?);
+                }
+                s if s.starts_with("--threads=") => {
+                    threads_override = Some(s[10..].parse().map_err(|_| (2, format!("{cmd_name}: invalid threads")))?);
+                }
+                _ => {
+                    if is_rg {
+                        if let Some(res) = try_external_tool_fallback("rg", args, cwd, stdin, env, ctx) {
+                            return res;
+                        }
+                        return Err((
+                            2,
+                            format!(
+                                "rg: unsupported flag '{arg}' in built-in rg (run 'rg --help' for supported flags, or install ripgrep 'rg.exe' on PATH for automatic fallback)"
+                            ),
+                        ));
+                    }
+                    return Err((2, format!("{cmd_name}: unsupported flag '{arg}'")));
+                }
             }
             i += 1;
             continue;
@@ -2765,6 +3156,13 @@ fn run_search_sync(
             let mut j = 0;
             while j < chars.len() {
                 match chars[j] {
+                    'V' if is_rg => {
+                        return Ok((
+                            0,
+                            format!("fastsh built-in rg {}\n", env!("CARGO_PKG_VERSION")),
+                            String::new(),
+                        ));
+                    }
                     'i' => case_mode = CaseMode::Insensitive,
                     'S' => case_mode = CaseMode::Smart,
                     'F' => fixed_strings = true,
@@ -2782,6 +3180,7 @@ fn run_search_sync(
                     '.' => hidden = true,
                     'u' => no_ignore = true,
                     'a' => text_mode = true,
+                    'L' => follow_links = true,
                     'r' | 'R' => {}
                     'E' => {
                         if is_rg {
@@ -2793,12 +3192,22 @@ fn run_search_sync(
                     }
                     'g' => {
                         let val = take_short_val(&chars, j, args, &mut i, cmd_name, "-g")?;
-                        push_glob(&mut globs, &val)?;
+                        push_glob(&mut globs, &val, false)?;
                         break;
                     }
                     't' => {
                         let val = take_short_val(&chars, j, args, &mut i, cmd_name, "-t")?;
                         types.push(val.to_ascii_lowercase());
+                        break;
+                    }
+                    'T' => {
+                        let val = take_short_val(&chars, j, args, &mut i, cmd_name, "-T")?;
+                        types_not.push(val.to_ascii_lowercase());
+                        break;
+                    }
+                    'j' => {
+                        let val = take_short_val(&chars, j, args, &mut i, cmd_name, "-j")?;
+                        threads_override = Some(val.parse().map_err(|_| (2, format!("{cmd_name}: invalid -j '{val}'")))?);
                         break;
                     }
                     'm' => {
@@ -2828,7 +3237,20 @@ fn run_search_sync(
                         patterns.push(val);
                         break;
                     }
-                    other => return Err((2, format!("{cmd_name}: unsupported flag '-{other}'"))),
+                    other => {
+                        if is_rg {
+                            if let Some(res) = try_external_tool_fallback("rg", args, cwd, stdin, env, ctx) {
+                                return res;
+                            }
+                            return Err((
+                                2,
+                                format!(
+                                    "rg: unsupported flag '-{other}' in built-in rg (run 'rg --help' for supported flags, or install ripgrep 'rg.exe' on PATH for automatic fallback)"
+                                ),
+                            ));
+                        }
+                        return Err((2, format!("{cmd_name}: unsupported flag '-{other}'")));
+                    }
                 }
                 j += 1;
             }
@@ -2864,7 +3286,18 @@ fn run_search_sync(
                 })
                 .collect::<Result<Vec<_>, _>>()?
         };
-        return run_rg_files(&roots, cwd, hidden, no_ignore, max_depth, &globs, &types, stats);
+        return run_rg_files(
+            &roots,
+            cwd,
+            hidden,
+            no_ignore,
+            follow_links,
+            max_depth,
+            &globs,
+            &types,
+            &types_not,
+            stats,
+        );
     }
 
     let roots: Vec<PathBuf> = if path_args.is_empty() && stdin.is_some() {
@@ -2899,15 +3332,21 @@ fn run_search_sync(
             word_regexp,
             hidden,
             no_ignore,
+            follow_links,
             text_mode,
             encoding_mode,
             fallback_enc,
             max_depth,
             &globs,
             &types,
+            &types_not,
             stdin,
         );
     }
+
+    let patterns_may_span_lines = patterns
+        .iter()
+        .any(|p| p.contains('\n') || p.contains('\r') || p.contains("(?s") || p.contains("\\n"));
 
     let mut builder = RegexMatcherBuilder::new();
     builder.fixed_strings(fixed_strings);
@@ -2975,6 +3414,12 @@ fn run_search_sync(
             None,
         )
         .map_err(|e| (2, format!("{cmd_name}: {e}")))?;
+        if files_without_match {
+            if match_count == 0 {
+                return Ok((0, "(standard input)\n".to_string(), String::new()));
+            }
+            return Ok((1, String::new(), String::new()));
+        }
         if quiet {
             return Ok((if match_count > 0 { 0 } else { 1 }, String::new(), String::new()));
         }
@@ -2998,21 +3443,24 @@ fn run_search_sync(
     let show_prefix = force_heading.unwrap_or(!single_file);
     let line_nums = show_line_numbers.unwrap_or(is_rg);
 
-    // Hot cache fast path when searching a single watched directory
-    if roots.len() == 1 && roots[0].is_dir() {
+    // Hot cache fast path when searching a single watched directory (skip when -L/--follow is requested)
+    if !follow_links && roots.len() == 1 && roots[0].is_dir() {
         if let Some(tree) = workspace_cache::global().get_tree(&roots[0], hidden, no_ignore, max_depth) {
             return search_cached_tree(
                 is_rg,
                 &tree.entries,
                 cwd,
                 &matcher,
+                patterns_may_span_lines,
                 &types,
+                &types_not,
                 &globs,
                 invert_match,
                 only_matching,
                 quiet,
                 count_only,
                 files_with_matches,
+                files_without_match,
                 show_prefix,
                 line_nums,
                 text_mode,
@@ -3021,13 +3469,15 @@ fn run_search_sync(
                 before_ctx,
                 after_ctx,
                 max_count,
+                max_filesize,
+                threads_override,
             );
         }
     }
 
     let cache = workspace_cache::global();
     let walk_ticket: Option<(Arc<DirWatcher>, u64)> =
-        if roots.len() == 1 && roots[0].is_dir() && !quiet && cache.is_enabled() {
+        if !follow_links && roots.len() == 1 && roots[0].is_dir() && !quiet && cache.is_enabled() {
             cache.begin_watched_walk(&roots[0])
         } else {
             None
@@ -3039,8 +3489,6 @@ fn run_search_sync(
     let collected_bytes: SharedCachedByteRecords = Arc::new(Mutex::new(Vec::new()));
     let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let found_any = Arc::new(AtomicBool::new(false));
-    let globs = Arc::new(globs);
-    let types = Arc::new(types);
     let explicit_files: Arc<HashSet<PathBuf>> =
         Arc::new(roots.iter().filter(|r| r.is_file()).cloned().collect());
     let cwd_owned = cwd.to_path_buf();
@@ -3048,12 +3496,10 @@ fn run_search_sync(
 
     struct FlushSearch {
         local: Vec<(String, String)>,
-        local_tree: Vec<CachedFileEntry>,
         local_bytes: Vec<CachedByteRecord>,
         local_bytes_total: usize,
         local_errs: Vec<String>,
         shared: Arc<Mutex<Vec<(String, String)>>>,
-        shared_tree: Arc<Mutex<Vec<CachedFileEntry>>>,
         shared_bytes: SharedCachedByteRecords,
         shared_errs: Arc<Mutex<Vec<String>>>,
     }
@@ -3062,11 +3508,6 @@ fn run_search_sync(
             if !self.local.is_empty() {
                 if let Ok(mut g) = self.shared.lock() {
                     g.append(&mut self.local);
-                }
-            }
-            if !self.local_tree.is_empty() {
-                if let Ok(mut g) = self.shared_tree.lock() {
-                    g.append(&mut self.local_tree);
                 }
             }
             if !self.local_bytes.is_empty() {
@@ -3082,28 +3523,25 @@ fn run_search_sync(
         }
     }
 
-    // Share filtering, encoding detection, binary handling and output formatting between
-    // explicit files and directory entries. Only directory walks need a pool of visitors.
-    let make_visitor = || {
+    // 构造可复用的单文件搜索闭包：
+    // 1. 线程本地复用 `read_buf` 缓冲，消除小文件逐个 `Vec` + `Arc` 分配；
+    // 2. 8 KB 头部检测二进制文件提前早退，不读剩余字节；
+    // 3. 非反转且无特殊编码场景优先用 `matcher.is_match` 做 SIMD 整块预过滤，直接跳过 99% 未命中文件；
+    // 4. 超过 512 KB 的文件直接复用已打开的 `File` 句柄调用 `search_file`，避免二次 `CreateFileW`。
+    let make_file_processor = || {
         let matcher = matcher.clone();
         let results = results.clone();
-        let collected_tree = collected_tree.clone();
         let collected_bytes = collected_bytes.clone();
         let errors = errors.clone();
         let found_any = found_any.clone();
-        let globs = globs.clone();
-        let types = types.clone();
         let explicit_files = explicit_files.clone();
         let cwd_owned = cwd_owned.clone();
-        let base_root = base_root.clone();
         let mut flush = FlushSearch {
             local: Vec::new(),
-            local_tree: Vec::new(),
             local_bytes: Vec::new(),
             local_bytes_total: 0,
             local_errs: Vec::new(),
             shared: results,
-            shared_tree: collected_tree,
             shared_bytes: collected_bytes,
             shared_errs: errors,
         };
@@ -3149,40 +3587,213 @@ fn run_search_sync(
         } else {
             None
         };
+        let mut read_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
 
-        move |path: &Path, ft: Option<fs::FileType>, depth: usize| {
+        move |path: &Path| -> bool {
             if quiet && found_any.load(Ordering::Relaxed) {
-                return WalkState::Quit;
+                return false;
             }
-            let is_f = ft.map(|t| t.is_file()).unwrap_or(false);
-            let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
-            let is_l = ft.map(|t| t.is_symlink()).unwrap_or(false);
-            if record_tree && (is_f || (is_d && depth > 0)) {
-                flush.local_tree.push(CachedFileEntry {
-                    abs_path: path.to_path_buf(),
-                    rel_path: format_path_display(&base_root, path),
-                    file_name: path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string(),
-                    ext_lower: if is_f {
-                        path.extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.to_ascii_lowercase())
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    },
-                    is_dir: is_d,
-                    is_file: is_f,
-                    is_symlink: is_l,
-                });
-            }
-            if !is_f {
-                return WalkState::Continue;
+            let display = format_path_display(&cwd_owned, path);
+            let is_explicit = explicit_files.contains(path);
+
+            let mut file = match File::open(path) {
+                Ok(f) => f,
+                Err(err) => {
+                    flush.local_errs.push(format!("{cmd_name}: {display}: {err}\n"));
+                    return true;
+                }
+            };
+            let meta = match file.metadata() {
+                Ok(m) => m,
+                Err(err) => {
+                    flush.local_errs.push(format!("{cmd_name}: {display}: {err}\n"));
+                    return true;
+                }
+            };
+            let (sz, mt) = workspace_cache::metadata_sig(&meta);
+            if max_filesize.is_some_and(|limit| sz > limit) {
+                return true;
             }
 
-            let display = format_path_display(&cwd_owned, path);
-            if !matches_type_and_glob(path, &display, &types, &globs) {
-                return WalkState::Continue;
+            let active_searcher = if !text_mode && is_explicit {
+                explicit_searcher.as_mut().unwrap_or(&mut walk_searcher)
+            } else {
+                &mut walk_searcher
+            };
+
+            if sz <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 {
+                read_buf.clear();
+                let is_binary: bool;
+                if sz <= 8192 {
+                    if let Err(err) = file.read_to_end(&mut read_buf) {
+                        flush.local_errs.push(format!("{cmd_name}: {display}: {err}\n"));
+                        return true;
+                    }
+                    is_binary = is_non_text_binary_prefix(&read_buf, encoding_mode, fallback_enc);
+                    if is_binary && !text_mode && !is_explicit {
+                        return true;
+                    }
+                } else {
+                    read_buf.resize(8192, 0);
+                    let first_n = match read_up_to_slice(&mut file, &mut read_buf) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            flush.local_errs.push(format!("{cmd_name}: {display}: {err}\n"));
+                            return true;
+                        }
+                    };
+                    read_buf.truncate(first_n);
+                    is_binary = is_non_text_binary_prefix(&read_buf, encoding_mode, fallback_enc);
+                    if is_binary && !text_mode && !is_explicit {
+                        return true;
+                    }
+                    if first_n == 8192 {
+                        read_buf.reserve((sz as usize).saturating_sub(first_n));
+                        if let Err(err) = file.read_to_end(&mut read_buf) {
+                            flush.local_errs.push(format!("{cmd_name}: {display}: {err}\n"));
+                            return true;
+                        }
+                    }
+                }
+
+                // 仅在启用目录树缓存且未超单线程 8 MB 预算时克隆一份文本字节入内存缓存
+                let raw_has_nul = memchr::memchr(0, &read_buf[..read_buf.len().min(8192)]).is_some();
+                if record_tree
+                    && !quiet
+                    && !raw_has_nul
+                    && flush.local_bytes_total < 8 * 1024 * 1024
+                {
+                    flush.local_bytes_total += read_buf.len();
+                    flush
+                        .local_bytes
+                        .push((path.to_path_buf(), sz, mt, Arc::new(read_buf.clone())));
+                }
+
+                let use_fb = encoding_mode == EncodingMode::Auto
+                    && fallback_enc.is_some_and(|fb| {
+                        probe_needs_fallback(
+                            &read_buf[..read_buf.len().min(FALLBACK_PROBE_BYTES)],
+                            read_buf.len() <= FALLBACK_PROBE_BYTES,
+                            fb,
+                            text_mode,
+                        )
+                    });
+
+                // SIMD 整块快速预检：跳过 99% 未命中文件的逐行切分与 SearchSink 构造
+                let can_simd_prefilter = !use_fb
+                    && !matches!(encoding_mode, EncodingMode::Explicit(_))
+                    && !has_utf16_bom(&read_buf);
+                if can_simd_prefilter {
+                    let scan_slice = read_buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&read_buf);
+                    if !invert_match && !files_without_match {
+                        match matcher.is_match(scan_slice) {
+                            Ok(false) => return true,
+                            Ok(true) if !is_explicit && !patterns_may_span_lines && (quiet || files_with_matches) => {
+                                found_any.store(true, Ordering::Relaxed);
+                                if quiet {
+                                    return false;
+                                }
+                                flush.local.push((display.clone(), format!("{display}\n")));
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    } else if files_without_match && !invert_match && !is_explicit && !patterns_may_span_lines {
+                        if let Ok(matched) = matcher.is_match(scan_slice) {
+                            if !matched {
+                                found_any.store(true, Ordering::Relaxed);
+                                flush.local.push((display.clone(), format!("{display}\n")));
+                            }
+                            return true;
+                        }
+                    }
+                }
+
+                let mut file_out = String::new();
+                let prefix_opt = if show_prefix { Some(display.as_str()) } else { None };
+                let mut sink = SearchSink {
+                    matcher: &matcher,
+                    prefix_name: prefix_opt,
+                    invert_match,
+                    only_matching,
+                    quiet: quiet || files_without_match,
+                    count_only,
+                    files_with_matches: files_with_matches || files_without_match,
+                    line_nums,
+                    out: &mut file_out,
+                    count: 0,
+                    found_any: if files_without_match { None } else { Some(&found_any) },
+                    binary_offset: None,
+                };
+                let s = if use_fb {
+                    fallback_walk_searcher.as_mut().unwrap_or(active_searcher)
+                } else {
+                    active_searcher
+                };
+                if let Err(err) = s.search_slice(&matcher, &read_buf, &mut sink) {
+                    flush.local_errs.push(format!("{cmd_name}: {display}: {err}\n"));
+                    return true;
+                }
+                let count = sink.count;
+                let binary_offset = sink.binary_offset;
+                if files_without_match {
+                    if count == 0 {
+                        found_any.store(true, Ordering::Relaxed);
+                        flush.local.push((display.clone(), format!("{display}\n")));
+                    }
+                    return true;
+                }
+                if count > 0 {
+                    if files_with_matches {
+                        file_out = format!("{display}\n");
+                    } else if count_only {
+                        file_out = if show_prefix {
+                            format!("{display}:{count}\n")
+                        } else {
+                            format!("{count}\n")
+                        };
+                    } else if !text_mode && is_explicit {
+                        if let Some(off) = binary_offset {
+                            file_out = if show_prefix {
+                                format!("{display}: binary file matches (found \"\\0\" byte around offset {off})\n")
+                            } else {
+                                format!("binary file matches (found \"\\0\" byte around offset {off})\n")
+                            };
+                        }
+                    }
+                    if !file_out.is_empty() {
+                        flush.local.push((display, file_out));
+                    }
+                }
+                return !(quiet && found_any.load(Ordering::Relaxed));
             }
+
+            // >512 KB 大文件：复用当前已打开的 `File` 句柄直接搜索，彻底消除二次 `CreateFileW`
+            let use_fb = if encoding_mode == EncodingMode::Auto {
+                if let Some(fb) = fallback_enc {
+                    read_buf.resize(FALLBACK_PROBE_BYTES + 1, 0);
+                    let probed = match read_up_to_slice(&mut file, &mut read_buf) {
+                        Ok(n) => {
+                            let complete = n <= FALLBACK_PROBE_BYTES;
+                            probe_needs_fallback(
+                                &read_buf[..n.min(FALLBACK_PROBE_BYTES)],
+                                complete,
+                                fb,
+                                text_mode,
+                            )
+                        }
+                        Err(_) => false,
+                    };
+                    if file.seek(SeekFrom::Start(0)).is_err() {
+                        return true;
+                    }
+                    probed
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
 
             let mut file_out = String::new();
             let prefix_opt = if show_prefix { Some(display.as_str()) } else { None };
@@ -3191,81 +3802,33 @@ fn run_search_sync(
                 prefix_name: prefix_opt,
                 invert_match,
                 only_matching,
-                quiet,
+                quiet: quiet || files_without_match,
                 count_only,
-                files_with_matches,
+                files_with_matches: files_with_matches || files_without_match,
                 line_nums,
                 out: &mut file_out,
                 count: 0,
-                found_any: Some(&found_any),
+                found_any: if files_without_match { None } else { Some(&found_any) },
                 binary_offset: None,
             };
-
-            let small_meta = if record_tree && !quiet {
-                fs::File::open(path)
-                    .ok()
-                    .and_then(|mut f| {
-                        let m = f.metadata().ok()?;
-                        let (sz, mt) = workspace_cache::metadata_sig(&m);
-                        if sz <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 {
-                            let mut bytes = Vec::with_capacity(sz as usize);
-                            f.read_to_end(&mut bytes).ok()?;
-                            Some((sz, mt, Arc::new(bytes)))
-                        } else {
-                            None
-                        }
-                    })
+            let s = if use_fb {
+                fallback_walk_searcher.as_mut().unwrap_or(active_searcher)
             } else {
-                None
+                active_searcher
             };
-
-            let is_explicit = explicit_files.contains(path);
-            let active_searcher = if !text_mode && is_explicit {
-                explicit_searcher.as_mut().unwrap_or(&mut walk_searcher)
-            } else {
-                &mut walk_searcher
-            };
-            let search_res = if let Some((sz, mt, arc_bytes)) = small_meta {
-                let use_fb = encoding_mode == EncodingMode::Auto
-                    && fallback_enc.is_some_and(|fb| {
-                        probe_needs_fallback(
-                            &arc_bytes[..arc_bytes.len().min(FALLBACK_PROBE_BYTES)],
-                            arc_bytes.len() <= FALLBACK_PROBE_BYTES,
-                            fb,
-                            text_mode,
-                        )
-                    });
-                let s = if use_fb {
-                    fallback_walk_searcher.as_mut().unwrap_or(active_searcher)
-                } else {
-                    active_searcher
-                };
-                let res = s.search_slice(&matcher, &arc_bytes, &mut sink);
-                if flush.local_bytes_total < 8 * 1024 * 1024
-                    && memchr::memchr(0, &arc_bytes[..arc_bytes.len().min(8192)]).is_none()
-                {
-                    flush.local_bytes_total += arc_bytes.len();
-                    flush.local_bytes.push((path.to_path_buf(), sz, mt, arc_bytes));
-                }
-                res
-            } else {
-                let use_fb = encoding_mode == EncodingMode::Auto
-                    && fallback_enc.is_some_and(|fb| file_needs_fallback(path, fb, text_mode));
-                let s = if use_fb {
-                    fallback_walk_searcher.as_mut().unwrap_or(active_searcher)
-                } else {
-                    active_searcher
-                };
-                s.search_path(&matcher, path, &mut sink)
-            };
+            if let Err(err) = s.search_file(&matcher, &file, &mut sink) {
+                flush.local_errs.push(format!("{cmd_name}: {display}: {err}\n"));
+                return true;
+            }
             let count = sink.count;
             let binary_offset = sink.binary_offset;
-
-            if let Err(err) = search_res {
-                flush.local_errs.push(format!("{cmd_name}: {display}: {err}\n"));
-                return WalkState::Continue;
+            if files_without_match {
+                if count == 0 {
+                    found_any.store(true, Ordering::Relaxed);
+                    flush.local.push((display.clone(), format!("{display}\n")));
+                }
+                return true;
             }
-
             if count > 0 {
                 if files_with_matches {
                     file_out = format!("{display}\n");
@@ -3288,39 +3851,140 @@ fn run_search_sync(
                     flush.local.push((display, file_out));
                 }
             }
-
-            if quiet && found_any.load(Ordering::Relaxed) {
-                WalkState::Quit
-            } else {
-                WalkState::Continue
-            }
+            !(quiet && found_any.load(Ordering::Relaxed))
         }
     };
 
-    // The explicit path has already passed the workspace boundary check. A plain file
-    // is a depth-zero walk with one entry. Leave links and metadata failures to the
-    // walker so its link traversal and error reporting remain identical.
+    // 单一常规文件走直通快路径（零线程池与 WalkBuilder 构造开销）
     let direct_file_type = if single_file {
-        fs::symlink_metadata(&roots[0]).ok().map(|meta| meta.file_type()).filter(|ft| ft.is_file())
+        fs::symlink_metadata(&roots[0])
+            .ok()
+            .map(|meta| meta.file_type())
+            .filter(|ft| ft.is_file())
     } else {
         None
     };
-    if let Some(ft) = direct_file_type {
-        make_visitor()(&roots[0], Some(ft), 0);
+    if direct_file_type.is_some() {
+        let display = format_path_display(&cwd_owned, &roots[0]);
+        if matches_type_and_glob(&roots[0], &display, &types, &types_not, &globs) {
+            let mut proc_file = make_file_processor();
+            let _ = proc_file(&roots[0]);
+        }
     } else {
+        // 流水线并行引擎：遍历线程专注 `FindNextFileW` 与 ignore/glob 过滤并分批投喂，
+        // N 个工作线程立即并发执行 `CreateFileW` + 读入 + SIMD 预检，彻底解决平铺单目录
+        // 在 `WalkBuilder::build_parallel()` 下退化为单线程串行的冷态瓶颈。
         let permit = WalkPermit::acquire();
+        let workers = threads_override
+            .map(|t| t.clamp(1, 16))
+            .unwrap_or_else(|| permit.threads());
         let apply_default_noise = !no_ignore && !root_has_gitignore(&roots);
-        let walk = build_walk(&roots, is_rg, hidden, no_ignore, max_depth, apply_default_noise, permit.threads());
-        walk.build_parallel().run(|| {
-            let mut visit = make_visitor();
-            let errors_for_walk = &errors;
-            Box::new(move |entry| match entry {
-                Ok(entry) => visit(entry.path(), entry.file_type(), entry.depth()),
-                Err(err) => {
-                    errors_for_walk.lock().unwrap_or_else(|e| e.into_inner()).push(format!("{cmd_name}: {err}\n"));
-                    WalkState::Continue
+        let walk = build_walk_opts(
+            &roots,
+            is_rg,
+            hidden,
+            no_ignore,
+            follow_links,
+            max_depth,
+            apply_default_noise,
+            1,
+        );
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<PathBuf>>(workers * 4);
+        let shared_rx = parking_lot::Mutex::new(rx);
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let rx_ref = &shared_rx;
+                let mut proc_file = make_file_processor();
+                scope.spawn(move || loop {
+                    let batch = {
+                        let guard = rx_ref.lock();
+                        guard.recv()
+                    };
+                    let Ok(paths) = batch else {
+                        break;
+                    };
+                    for p in paths {
+                        if !proc_file(&p) {
+                            return;
+                        }
+                    }
+                });
+            }
+
+            let mut local_tree: Vec<CachedFileEntry> = Vec::new();
+            let mut local_errs: Vec<String> = Vec::new();
+            let mut batch: Vec<PathBuf> = Vec::with_capacity(16);
+
+            for entry in walk.build() {
+                if quiet && found_any.load(Ordering::Relaxed) {
+                    break;
                 }
-            })
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(err) => {
+                        local_errs.push(format!("{cmd_name}: {err}\n"));
+                        continue;
+                    }
+                };
+                let ft = entry.file_type();
+                let is_f = ft.map(|t| t.is_file()).unwrap_or(false);
+                let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
+                let is_l = ft.map(|t| t.is_symlink()).unwrap_or(false);
+                let path = entry.path();
+                if record_tree && (is_f || (is_d && entry.depth() > 0)) {
+                    local_tree.push(CachedFileEntry {
+                        abs_path: path.to_path_buf(),
+                        rel_path: format_path_display(&base_root, path),
+                        file_name: path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        ext_lower: if is_f {
+                            path.extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| e.to_ascii_lowercase())
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
+                        is_dir: is_d,
+                        is_file: is_f,
+                        is_symlink: is_l,
+                    });
+                }
+                if !is_f {
+                    continue;
+                }
+                let display = format_path_display(&cwd_owned, path);
+                if !matches_type_and_glob(path, &display, &types, &types_not, &globs) {
+                    continue;
+                }
+                batch.push(path.to_path_buf());
+                if batch.len() >= 16 {
+                    let to_send = std::mem::replace(&mut batch, Vec::with_capacity(16));
+                    if tx.send(to_send).is_err() {
+                        break;
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                let _ = tx.send(batch);
+            }
+            drop(tx);
+
+            if !local_tree.is_empty() {
+                if let Ok(mut g) = collected_tree.lock() {
+                    g.append(&mut local_tree);
+                }
+            }
+            if !local_errs.is_empty() {
+                if let Ok(mut g) = errors.lock() {
+                    g.append(&mut local_errs);
+                }
+            }
         });
     }
 
@@ -3371,6 +4035,29 @@ pub(crate) fn build_walk(
     apply_default_noise: bool,
     threads: usize,
 ) -> WalkBuilder {
+    build_walk_opts(
+        roots,
+        standard_filters,
+        hidden,
+        no_ignore,
+        false,
+        max_depth,
+        apply_default_noise,
+        threads,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_walk_opts(
+    roots: &[PathBuf],
+    standard_filters: bool,
+    hidden: bool,
+    no_ignore: bool,
+    follow_links: bool,
+    max_depth: Option<usize>,
+    apply_default_noise: bool,
+    threads: usize,
+) -> WalkBuilder {
     let mut wb = WalkBuilder::new(&roots[0]);
     for r in roots.iter().skip(1) {
         wb.add(r);
@@ -3382,6 +4069,7 @@ pub(crate) fn build_walk(
         .git_global(!no_ignore)
         .git_exclude(!no_ignore)
         .ignore(!no_ignore)
+        .follow_links(follow_links)
         .max_depth(max_depth)
         .threads(threads);
     if apply_default_noise {
@@ -3417,13 +4105,16 @@ fn search_cached_tree(
     entries: &[CachedFileEntry],
     cwd: &Path,
     matcher: &grep_regex::RegexMatcher,
+    patterns_may_span_lines: bool,
     types: &[String],
-    globs: &[(bool, Pattern)],
+    types_not: &[String],
+    globs: &[GlobRule],
     invert_match: bool,
     only_matching: bool,
     quiet: bool,
     count_only: bool,
     files_with_matches: bool,
+    files_without_match: bool,
     show_prefix: bool,
     line_nums: bool,
     text_mode: bool,
@@ -3432,12 +4123,18 @@ fn search_cached_tree(
     before_ctx: usize,
     after_ctx: usize,
     max_count: Option<u64>,
+    max_filesize: Option<u64>,
+    threads_override: Option<usize>,
 ) -> Result<(i32, String, String), (i32, String)> {
     if entries.is_empty() {
         return Ok((1, String::new(), String::new()));
     }
     let _permit = WalkPermit::acquire();
-    let workers = _permit.threads().min(entries.len()).max(1);
+    let workers = threads_override
+        .map(|t| t.clamp(1, 16))
+        .unwrap_or_else(|| _permit.threads())
+        .min(entries.len())
+        .max(1);
     let chunk_sz = entries.len().div_ceil(workers);
     let found_any = AtomicBool::new(false);
     let shard_results = std::sync::Mutex::new(Vec::<(String, String)>::new());
@@ -3485,27 +4182,24 @@ fn search_cached_tree(
                         continue;
                     }
                     let display = format_path_display(cwd, &e.abs_path);
-                    if !matches_type_and_glob(&e.abs_path, &display, types, globs) {
+                    if !matches_type_and_glob(&e.abs_path, &display, types, types_not, globs) {
                         continue;
                     }
-                    let mut file_out = String::new();
-                    let prefix_opt = if show_prefix { Some(display.as_str()) } else { None };
-                    let mut sink = SearchSink {
-                        matcher,
-                        prefix_name: prefix_opt,
-                        invert_match,
-                        only_matching,
-                        quiet,
-                        count_only,
-                        files_with_matches,
-                        line_nums,
-                        out: &mut file_out,
-                        count: 0,
-                        found_any: Some(found_any_ref),
-                        binary_offset: None,
-                    };
-                    let result = match cached_search_bytes(&e.abs_path, text_mode) {
+                    let cached = cached_search_bytes(&e.abs_path, text_mode);
+                    match cached {
                         Ok(Some(bytes)) => {
+                            if max_filesize.is_some_and(|limit| bytes.len() as u64 > limit) {
+                                continue;
+                            }
+                            let is_binary = !text_mode
+                                && is_non_text_binary_prefix(
+                                    &bytes[..bytes.len().min(8192)],
+                                    encoding_mode,
+                                    fallback_enc,
+                                );
+                            if is_binary {
+                                continue;
+                            }
                             let use_fb = encoding_mode == EncodingMode::Auto
                                 && fallback_enc.is_some_and(|fb| {
                                     probe_needs_fallback(
@@ -3515,14 +4209,112 @@ fn search_cached_tree(
                                         text_mode,
                                     )
                                 });
+                            // 热态内存缓存同样享受 SIMD 整块预过滤，2000 小文件热搜压至个位数毫秒
+                            if !use_fb
+                                && !matches!(encoding_mode, EncodingMode::Explicit(_))
+                                && !has_utf16_bom(&bytes)
+                            {
+                                let scan_slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+                                if !invert_match && !files_without_match {
+                                    match matcher.is_match(scan_slice) {
+                                        Ok(false) => continue,
+                                        Ok(true) if !patterns_may_span_lines && (quiet || files_with_matches) => {
+                                            found_any_ref.store(true, Ordering::Relaxed);
+                                            if quiet {
+                                                break;
+                                            }
+                                            local.push((display.clone(), format!("{display}\n")));
+                                            continue;
+                                        }
+                                        _ => {}
+                                    }
+                                } else if files_without_match && !invert_match && !patterns_may_span_lines {
+                                    if let Ok(matched) = matcher.is_match(scan_slice) {
+                                        if !matched {
+                                            found_any_ref.store(true, Ordering::Relaxed);
+                                            local.push((display.clone(), format!("{display}\n")));
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            let mut file_out = String::new();
+                            let prefix_opt = if show_prefix { Some(display.as_str()) } else { None };
+                            let mut sink = SearchSink {
+                                matcher,
+                                prefix_name: prefix_opt,
+                                invert_match,
+                                only_matching,
+                                quiet: quiet || files_without_match,
+                                count_only,
+                                files_with_matches: files_with_matches || files_without_match,
+                                line_nums,
+                                out: &mut file_out,
+                                count: 0,
+                                found_any: if files_without_match { None } else { Some(found_any_ref) },
+                                binary_offset: None,
+                            };
                             let active = if use_fb {
                                 fallback_searcher.as_mut().unwrap_or(&mut searcher)
                             } else {
                                 &mut searcher
                             };
-                            active.search_slice(matcher, &bytes, &mut sink)
+                            if let Err(err) = active.search_slice(matcher, &bytes, &mut sink) {
+                                if is_rg {
+                                    if let Ok(mut errors) = errors.lock() {
+                                        errors.push(format!("rg: {display}: {err}\n"));
+                                    }
+                                }
+                                continue;
+                            }
+                            let count = sink.count;
+                            if files_without_match {
+                                if count == 0 {
+                                    found_any_ref.store(true, Ordering::Relaxed);
+                                    local.push((display, format!("{display_out}\n", display_out = format_path_display(cwd, &e.abs_path))));
+                                }
+                                continue;
+                            }
+                            if count > 0 {
+                                if quiet {
+                                    break;
+                                }
+                                if files_with_matches {
+                                    file_out = format!("{display}\n");
+                                } else if count_only {
+                                    file_out = if show_prefix {
+                                        format!("{display}:{count}\n")
+                                    } else {
+                                        format!("{count}\n")
+                                    };
+                                }
+                                if !file_out.is_empty() {
+                                    local.push((display, file_out));
+                                }
+                            }
                         }
                         Ok(None) => {
+                            if let Some(limit) = max_filesize {
+                                if fs::metadata(&e.abs_path).is_ok_and(|m| m.len() > limit) {
+                                    continue;
+                                }
+                            }
+                            let mut file_out = String::new();
+                            let prefix_opt = if show_prefix { Some(display.as_str()) } else { None };
+                            let mut sink = SearchSink {
+                                matcher,
+                                prefix_name: prefix_opt,
+                                invert_match,
+                                only_matching,
+                                quiet: quiet || files_without_match,
+                                count_only,
+                                files_with_matches: files_with_matches || files_without_match,
+                                line_nums,
+                                out: &mut file_out,
+                                count: 0,
+                                found_any: if files_without_match { None } else { Some(found_any_ref) },
+                                binary_offset: None,
+                            };
                             let use_fb = encoding_mode == EncodingMode::Auto
                                 && fallback_enc
                                     .is_some_and(|fb| file_needs_fallback(&e.abs_path, fb, text_mode));
@@ -3531,35 +4323,46 @@ fn search_cached_tree(
                             } else {
                                 &mut searcher
                             };
-                            active.search_path(matcher, &e.abs_path, &mut sink)
-                        }
-                        Err(err) => Err(err),
-                    };
-                    if let Err(err) = result {
-                        if is_rg {
-                            if let Ok(mut errors) = errors.lock() {
-                                errors.push(format!("rg: {display}: {err}\n"));
+                            if let Err(err) = active.search_path(matcher, &e.abs_path, &mut sink) {
+                                if is_rg {
+                                    if let Ok(mut errors) = errors.lock() {
+                                        errors.push(format!("rg: {display}: {err}\n"));
+                                    }
+                                }
+                                continue;
+                            }
+                            let count = sink.count;
+                            if files_without_match {
+                                if count == 0 {
+                                    found_any_ref.store(true, Ordering::Relaxed);
+                                    local.push((display.clone(), format!("{display}\n")));
+                                }
+                                continue;
+                            }
+                            if count > 0 {
+                                if quiet {
+                                    break;
+                                }
+                                if files_with_matches {
+                                    file_out = format!("{display}\n");
+                                } else if count_only {
+                                    file_out = if show_prefix {
+                                        format!("{display}:{count}\n")
+                                    } else {
+                                        format!("{count}\n")
+                                    };
+                                }
+                                if !file_out.is_empty() {
+                                    local.push((display, file_out));
+                                }
                             }
                         }
-                        continue;
-                    }
-
-                    let count = sink.count;
-                    if count > 0 {
-                        if quiet {
-                            break;
-                        }
-                        if files_with_matches {
-                            file_out = format!("{display}\n");
-                        } else if count_only {
-                            file_out = if show_prefix {
-                                format!("{display}:{count}\n")
-                            } else {
-                                format!("{count}\n")
-                            };
-                        }
-                        if !file_out.is_empty() {
-                            local.push((display, file_out));
+                        Err(err) => {
+                            if is_rg {
+                                if let Ok(mut errors) = errors.lock() {
+                                    errors.push(format!("rg: {display}: {err}\n"));
+                                }
+                            }
                         }
                     }
                 }
@@ -3596,12 +4399,14 @@ fn run_rg_counts(
     word_regexp: bool,
     hidden: bool,
     no_ignore: bool,
+    follow_links: bool,
     text_mode: bool,
     encoding_mode: EncodingMode,
     fallback_enc: Option<&'static encoding_rs::Encoding>,
     max_depth: Option<usize>,
-    globs: &[(bool, Pattern)],
+    globs: &[GlobRule],
     types: &[String],
+    types_not: &[String],
     stdin: Option<ShellPipeReader>,
 ) -> Result<(i32, String, String), (i32, String)> {
     let mut counts = vec![0usize; patterns.len()];
@@ -3677,7 +4482,7 @@ fn run_rg_counts(
     };
 
     let cache = workspace_cache::global();
-    let tree = if roots.len() == 1 && roots[0].is_dir() {
+    let tree = if !follow_links && roots.len() == 1 && roots[0].is_dir() {
         cache.get_tree(&roots[0], hidden, no_ignore, max_depth)
     } else {
         None
@@ -3710,7 +4515,7 @@ fn run_rg_counts(
                         let mut local = vec![0usize; n_pats];
                         let mut seen = vec![false; n_pats];
                         for e in chunk {
-                            if !e.is_file || !matches_type_and_glob(&e.abs_path, &e.rel_path, types, globs) {
+                            if !e.is_file || !matches_type_and_glob(&e.abs_path, &e.rel_path, types, types_not, globs) {
                                 continue;
                             }
                             let result = match cached_search_bytes(&e.abs_path, text_mode) {
@@ -3754,17 +4559,18 @@ fn run_rg_counts(
         }
     } else if !roots.is_empty() {
         let permit = WalkPermit::acquire();
-        let walk_ticket = if roots.len() == 1 && roots[0].is_dir() && cache.is_enabled() {
+        let walk_ticket = if !follow_links && roots.len() == 1 && roots[0].is_dir() && cache.is_enabled() {
             cache.begin_watched_walk(&roots[0])
         } else {
             None
         };
         let record_tree = walk_ticket.is_some();
-        let wb = build_walk(roots, true, hidden, no_ignore, max_depth, !no_ignore && !root_has_gitignore(roots), permit.threads());
+        let wb = build_walk_opts(roots, true, hidden, no_ignore, follow_links, max_depth, !no_ignore && !root_has_gitignore(roots), permit.threads());
         let counts_shared = Arc::new(Mutex::new(vec![0usize; patterns.len()]));
         let tree_entries = Arc::new(Mutex::new(Vec::<CachedFileEntry>::new()));
         let bytes_shared = Arc::new(Mutex::new(Vec::<(PathBuf, u64, u128, Arc<Vec<u8>>)>::new()));
         let types = Arc::new(types.to_vec());
+        let types_not = Arc::new(types_not.to_vec());
         let globs = Arc::new(globs.to_vec());
         let ac = Arc::new(ac);
         let matchers = Arc::new(matchers);
@@ -3805,6 +4611,7 @@ fn run_rg_counts(
             let tree_entries = tree_entries.clone();
             let bytes_shared = bytes_shared.clone();
             let types = types.clone();
+            let types_not = types_not.clone();
             let globs = globs.clone();
             let ac = ac.clone();
             let matchers = matchers.clone();
@@ -3851,7 +4658,7 @@ fn run_rg_counts(
                         is_symlink: is_l,
                     });
                 }
-                if !is_f || !matches_type_and_glob(p, &rel, &types, &globs) {
+                if !is_f || !matches_type_and_glob(p, &rel, &types, &types_not, &globs) {
                     return WalkState::Continue;
                 }
                 let count_slice_fn = |line_raw: &[u8], acc: &mut [usize], seen_buf: &mut [bool]| {
@@ -3947,17 +4754,28 @@ fn run_rg_files(
     cwd: &Path,
     hidden: bool,
     no_ignore: bool,
+    follow_links: bool,
     max_depth: Option<usize>,
-    globs: &[(bool, Pattern)],
+    globs: &[GlobRule],
     types: &[String],
+    types_not: &[String],
     stats: &ExecStats,
 ) -> Result<(i32, String, String), (i32, String)> {
-    if roots.len() == 1 && roots[0].is_dir() {
+    if !follow_links && roots.len() == 1 && roots[0].is_dir() {
         if let Some(tree) = workspace_cache::global().get_tree(&roots[0], hidden, no_ignore, max_depth) {
             let mut list: Vec<String> = tree
                 .entries
                 .iter()
-                .filter(|e| e.is_file && matches_type_and_glob(&e.abs_path, &format_path_display(cwd, &e.abs_path), types, globs))
+                .filter(|e| {
+                    e.is_file
+                        && matches_type_and_glob(
+                            &e.abs_path,
+                            &format_path_display(cwd, &e.abs_path),
+                            types,
+                            types_not,
+                            globs,
+                        )
+                })
                 .map(|e| format_path_display(cwd, &e.abs_path))
                 .collect();
             list.sort();
@@ -3973,17 +4791,18 @@ fn run_rg_files(
 
     let permit = WalkPermit::acquire();
     let cache = workspace_cache::global();
-    let walk_ticket = if roots.len() == 1 && roots[0].is_dir() && cache.is_enabled() {
+    let walk_ticket = if !follow_links && roots.len() == 1 && roots[0].is_dir() && cache.is_enabled() {
         cache.begin_watched_walk(&roots[0])
     } else {
         None
     };
     let record_tree = walk_ticket.is_some();
-    let wb = build_walk(
+    let wb = build_walk_opts(
         roots,
         true,
         hidden,
         no_ignore,
+        follow_links,
         max_depth,
         !no_ignore && !root_has_gitignore(roots),
         permit.threads(),
@@ -3994,6 +4813,7 @@ fn run_rg_files(
     let errors = Arc::new(Mutex::new(Vec::<String>::new()));
     let globs = Arc::new(globs.to_vec());
     let types = Arc::new(types.to_vec());
+    let types_not = Arc::new(types_not.to_vec());
     let cwd_owned = cwd.to_path_buf();
     let base_root = roots[0].clone();
 
@@ -4024,6 +4844,7 @@ fn run_rg_files(
         let errors = errors.clone();
         let globs = globs.clone();
         let types = types.clone();
+        let types_not = types_not.clone();
         let cwd_owned = cwd_owned.clone();
         let base_root = base_root.clone();
         let mut flush = FlushFiles {
@@ -4056,7 +4877,7 @@ fn run_rg_files(
                     }
                     if is_f {
                         let display = format_path_display(&cwd_owned, e.path());
-                        if matches_type_and_glob(e.path(), &display, &types, &globs) {
+                        if matches_type_and_glob(e.path(), &display, &types, &types_not, &globs) {
                             flush.local.push(display);
                         }
                     }
@@ -4087,33 +4908,57 @@ fn run_rg_files(
     Ok((code, out, err_out))
 }
 
-fn push_glob(globs: &mut Vec<(bool, Pattern)>, raw: &str) -> Result<(), (i32, String)> {
+#[derive(Clone)]
+struct GlobRule {
+    exclude: bool,
+    case_insensitive: bool,
+    pattern: Pattern,
+}
+
+fn push_glob(
+    globs: &mut Vec<GlobRule>,
+    raw: &str,
+    case_insensitive: bool,
+) -> Result<(), (i32, String)> {
     let (exclude, pat_str) = if let Some(stripped) = raw.strip_prefix('!') {
         (true, stripped)
     } else {
         (false, raw)
     };
     let pat = Pattern::new(pat_str).map_err(|e| (2, format!("invalid glob '{raw}': {e}")))?;
-    globs.push((exclude, pat));
+    globs.push(GlobRule {
+        exclude,
+        case_insensitive,
+        pattern: pat,
+    });
     Ok(())
 }
 
-fn matches_type_and_glob(path: &Path, display: &str, types: &[String], globs: &[(bool, Pattern)]) -> bool {
-    if !types.is_empty() {
+fn matches_type_and_glob(
+    path: &Path,
+    display: &str,
+    types: &[String],
+    types_not: &[String],
+    globs: &[GlobRule],
+) -> bool {
+    if !types.is_empty() || !types_not.is_empty() {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
-        let matched_type = types.iter().any(|t| {
+        let ext_matches = |t: &String| -> bool {
             let exts = type_extensions(t);
             if exts.is_empty() {
                 ext == *t
             } else {
                 exts.contains(&ext.as_str())
             }
-        });
-        if !matched_type {
+        };
+        if !types.is_empty() && !types.iter().any(ext_matches) {
+            return false;
+        }
+        if !types_not.is_empty() && types_not.iter().any(ext_matches) {
             return false;
         }
     }
@@ -4127,11 +4972,16 @@ fn matches_type_and_glob(path: &Path, display: &str, types: &[String], globs: &[
         .and_then(|n| n.to_str())
         .unwrap_or(display);
 
-    let has_include = globs.iter().any(|(exc, _)| !*exc);
+    let has_include = globs.iter().any(|r| !r.exclude);
     let mut included = !has_include;
-    for (exc, pat) in globs {
-        let hit = pat.matches(display) || pat.matches(file_name);
-        if *exc {
+    for rule in globs {
+        let opts = glob::MatchOptions {
+            case_sensitive: !rule.case_insensitive,
+            ..Default::default()
+        };
+        let hit = rule.pattern.matches_with(display, opts)
+            || rule.pattern.matches_with(file_name, opts);
+        if rule.exclude {
             if hit {
                 return false;
             }
@@ -4175,13 +5025,17 @@ impl ShellCommand for FdCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
+            let env = context.state.env_vars().clone();
             let mut stdout = context.stdout;
             let mut stderr = context.stderr;
             let code = tokio::task::spawn_blocking(move || {
-                match run_fd_sync(&args, &cwd, &ctx) {
-                    Ok((code, out)) => {
+                match run_fd_sync(&args, &cwd, Some(&env), &ctx) {
+                    Ok((code, out, err)) => {
                         if !out.is_empty() {
                             let _ = stdout.write_all(out.as_bytes());
+                        }
+                        if !err.is_empty() {
+                            let _ = stderr.write_all(err.as_bytes());
                         }
                         code
                     }
@@ -4199,10 +5053,16 @@ impl ShellCommand for FdCommand {
     }
 }
 
-fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, String), String> {
+fn run_fd_sync(
+    args: &[String],
+    cwd: &Path,
+    env: Option<&HashMap<OsString, OsString>>,
+    ctx: &ExecCtx,
+) -> Result<(i32, String, String), String> {
     let stats = &ctx.stats;
     let mut hidden = false;
     let mut no_ignore = false;
+    let mut follow_links = false;
     let mut case_mode = CaseMode::Smart;
     let mut fixed_strings = false;
     let mut glob_mode = false;
@@ -4213,21 +5073,33 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
     let mut exts: Vec<String> = Vec::new();
     let mut types: Vec<char> = Vec::new();
     let mut excludes: Vec<Pattern> = Vec::new();
+    let mut search_paths: Vec<String> = Vec::new();
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 0;
     let mut after_dashdash = false;
+    let mut used_dashdash = false;
     while i < args.len() {
         let arg = &args[i];
         if !after_dashdash && arg == "--" {
             after_dashdash = true;
+            used_dashdash = true;
             i += 1;
             continue;
         }
         if !after_dashdash && arg.starts_with("--") {
             match arg.as_str() {
+                "--help" => return Ok((0, FD_BUILTIN_HELP.to_string(), String::new())),
+                "--version" => {
+                    return Ok((
+                        0,
+                        format!("fastsh built-in fd {}\n", env!("CARGO_PKG_VERSION")),
+                        String::new(),
+                    ));
+                }
                 "--hidden" => hidden = true,
                 "--no-ignore" => no_ignore = true,
+                "--follow" => follow_links = true,
                 "--ignore-case" => case_mode = CaseMode::Insensitive,
                 "--case-sensitive" => case_mode = CaseMode::Sensitive,
                 "--fixed-strings" => fixed_strings = true,
@@ -4263,7 +5135,25 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
                     let v = args.get(i).ok_or("--exclude requires a value")?;
                     excludes.push(Pattern::new(v).map_err(|e| format!("invalid exclude '{v}': {e}"))?);
                 }
-                _ => return Err(format!("unsupported flag '{arg}'")),
+                "--search-path" | "--path" => {
+                    i += 1;
+                    let v = args.get(i).ok_or("--search-path requires a value")?;
+                    search_paths.push(v.clone());
+                }
+                s if s.starts_with("--search-path=") => {
+                    search_paths.push(s[14..].to_string());
+                }
+                s if s.starts_with("--path=") => {
+                    search_paths.push(s[7..].to_string());
+                }
+                _ => {
+                    if let Some(res) = try_external_tool_fallback("fd", args, cwd, None, env, ctx) {
+                        return res.map_err(|(_, msg)| msg);
+                    }
+                    return Err(format!(
+                        "unsupported flag '{arg}' in built-in fd (run 'fd --help' for supported flags, or install 'fd.exe' on PATH for automatic fallback)"
+                    ));
+                }
             }
             i += 1;
             continue;
@@ -4273,8 +5163,17 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
             let mut j = 0;
             while j < chars.len() {
                 match chars[j] {
+                    'h' => return Ok((0, FD_BUILTIN_HELP.to_string(), String::new())),
+                    'V' => {
+                        return Ok((
+                            0,
+                            format!("fastsh built-in fd {}\n", env!("CARGO_PKG_VERSION")),
+                            String::new(),
+                        ));
+                    }
                     'H' => hidden = true,
                     'I' => no_ignore = true,
+                    'L' => follow_links = true,
                     'i' => case_mode = CaseMode::Insensitive,
                     's' => case_mode = CaseMode::Sensitive,
                     'F' => fixed_strings = true,
@@ -4308,7 +5207,14 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
                         excludes.push(Pattern::new(&v).map_err(|e| format!("invalid -E '{v}': {e}"))?);
                         break;
                     }
-                    other => return Err(format!("unsupported flag '-{other}'")),
+                    other => {
+                        if let Some(res) = try_external_tool_fallback("fd", args, cwd, None, env, ctx) {
+                            return res.map_err(|(_, msg)| msg);
+                        }
+                        return Err(format!(
+                            "unsupported flag '-{other}' in built-in fd (run 'fd --help' for supported flags, or install 'fd.exe' on PATH for automatic fallback)"
+                        ));
+                    }
                 }
                 j += 1;
             }
@@ -4319,14 +5225,23 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
         i += 1;
     }
 
-    // 判定是否应把位置参数全部视为搜索目录而非 `<pattern> [paths...]`：
-    // 1. 当未显式开启 `--glob`/`--fixed-strings`/`--full-path`，且传入 >= 2 个位置参数、首参数不含正则元字符、
-    //    且全部参数均解析为当前允许范围内的真实目录时（如 `fd -t f src docs`），按多目录列举处理；
-    // 2. 当仅传入 1 个位置参数且带 `-e`/`-t` 过滤条件、且该参数为 `.` 或含路径分隔符的真实目录时
-    //    （如 `fd -e rs crates/` 或 `fd -t f ./src`），同样直接作为根目录处理，保留标准 `fd main src` 正则语义。
+    // 严格遵守标准 `fd <pattern> [paths...]` 语义，尤其确保 `.`（正则通配任意字符）永远
+    // 作为 pattern 解析，避免 `fd -t f . <dir>` 把当前工作目录误并入搜索根导致结果越界。
+    // 消歧与多目录规则：
+    // 1. 若用户显式传入 `--search-path` / `--path`，则搜索根以这些显式路径为准，位置参数首项为 pattern；
+    // 2. 若命令行包含 `--`，之后严格按 `<pattern> [paths...]` 解析，绝不触发目录启发式；
+    // 3. 仅当未传 `--`/`--search-path`/`--glob`/`--fixed-strings`/`--full-path`，且传入 >= 2 个位置参数、
+    //    首参数不是 `.`/`..` 且不含任何正则元字符（含 `.`）、全部参数均为允许范围内的真实目录时，
+    //    才兼容 `fd -t f src docs` 多目录写法；
+    // 4. 仅当传入 1 个位置参数且带 `-e`/`-t` 过滤条件、且该参数显式带路径分隔符/盘符（如 `src/`）且为真实目录时，
+    //    直接作为单目录根处理（单 `.` 按标准语义既匹配任意字符又搜索 CWD，结果同样准确）。
     let looks_like_regex_pattern = |s: &str| -> bool {
-        s.bytes()
-            .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'(' | b')' | b'|' | b'^' | b'$' | b'+'))
+        s.bytes().any(|b| {
+            matches!(
+                b,
+                b'.' | b'*' | b'?' | b'[' | b']' | b'(' | b')' | b'|' | b'^' | b'$' | b'+'
+            )
+        })
     };
     let looks_like_explicit_dir_arg = |s: &str| -> bool {
         s == "."
@@ -4336,12 +5251,25 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
             || (s.len() >= 2 && s.as_bytes()[1] == b':')
     };
 
-    let (pattern_opt, roots): (Option<String>, Vec<PathBuf>) = if positional.is_empty() {
+    let (pattern_opt, roots): (Option<String>, Vec<PathBuf>) = if !search_paths.is_empty() {
+        let mut iter = positional.into_iter();
+        let pat = iter.next();
+        let mut all_paths = search_paths;
+        all_paths.extend(iter);
+        let resolved_roots = all_paths
+            .into_iter()
+            .map(|p| ctx.resolve_path(cwd, &p, PathAccess::Read))
+            .collect::<Result<Vec<_>, _>>()?;
+        (pat, resolved_roots)
+    } else if positional.is_empty() {
         (None, vec![ctx.resolve_path(cwd, ".", PathAccess::Read)?])
-    } else if !glob_mode
+    } else if !used_dashdash
+        && !glob_mode
         && !fixed_strings
         && !full_path
         && positional.len() >= 2
+        && positional[0] != "."
+        && positional[0] != ".."
         && !looks_like_regex_pattern(&positional[0])
         && positional
             .iter()
@@ -4352,7 +5280,8 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
             .map(|p| ctx.resolve_path(cwd, &p, PathAccess::Read))
             .collect::<Result<Vec<_>, _>>()?;
         (None, resolved_roots)
-    } else if !glob_mode
+    } else if !used_dashdash
+        && !glob_mode
         && !fixed_strings
         && !full_path
         && positional.len() == 1
@@ -4437,7 +5366,7 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
     };
 
     // Hot cache fast path when scanning a single watched directory
-    if roots.len() == 1 && roots[0].is_dir() {
+    if !follow_links && roots.len() == 1 && roots[0].is_dir() {
         if let Some(tree) = workspace_cache::global().get_tree(&roots[0], hidden, no_ignore, max_depth) {
             let mut list: Vec<String> = tree
                 .entries
@@ -4453,20 +5382,20 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
             if !out.is_empty() {
                 out.push(if null_sep { '\0' } else { '\n' });
             }
-            return Ok((0, out));
+            return Ok((0, out, String::new()));
         }
     }
 
     let permit = WalkPermit::acquire();
     let cache = workspace_cache::global();
-    let walk_ticket = if roots.len() == 1 && roots[0].is_dir() && cache.is_enabled() {
+    let walk_ticket = if !follow_links && roots.len() == 1 && roots[0].is_dir() && cache.is_enabled() {
         cache.begin_watched_walk(&roots[0])
     } else {
         None
     };
     let record_tree = walk_ticket.is_some();
     let apply_default_noise = !no_ignore && !root_has_gitignore(&roots);
-    let wb = build_walk(&roots, true, hidden, no_ignore, max_depth, apply_default_noise, permit.threads());
+    let wb = build_walk_opts(&roots, true, hidden, no_ignore, follow_links, max_depth, apply_default_noise, permit.threads());
 
     let out_paths = Arc::new(Mutex::new(Vec::<String>::new()));
     let tree_entries = Arc::new(Mutex::new(Vec::<CachedFileEntry>::new()));
@@ -4628,7 +5557,7 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
     if !out.is_empty() {
         out.push(if null_sep { '\0' } else { '\n' });
     }
-    Ok((0, out))
+    Ok((0, out, String::new()))
 }
 
 struct FindCommand {
@@ -4995,6 +5924,16 @@ fn run_ls_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
             after_dashdash = true;
             continue;
         }
+        if !after_dashdash && arg == "--help" {
+            return Ok((0, LS_BUILTIN_HELP.to_string(), String::new()));
+        }
+        if !after_dashdash && arg == "--version" {
+            return Ok((
+                0,
+                format!("fastsh built-in ls {}\n", env!("CARGO_PKG_VERSION")),
+                String::new(),
+            ));
+        }
         if !after_dashdash && arg.starts_with('-') && arg.len() > 1 {
             for ch in arg[1..].chars() {
                 match ch {
@@ -5046,7 +5985,14 @@ fn run_ls_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
                 }
             }
             Err(e) => {
-                err.push_str(&format!("ls: cannot access '{t}': {e}\n"));
+                if t == "." {
+                    err.push_str(&format!(
+                        "ls: cannot access '.' ({}): {e}\n",
+                        resolved.display()
+                    ));
+                } else {
+                    err.push_str(&format!("ls: cannot access '{t}': {e}\n"));
+                }
                 exit_code = 1;
             }
         }
@@ -7664,19 +8610,23 @@ pub(crate) fn dispatch_subcommand(
         "rg" | "grep" => {
             // This dispatcher has no input stream. Search already returns owned output,
             // so no OS pipes, reader threads or intermediate byte copies are needed.
-            return match run_search_sync(lower == "rg", args, cwd, None, Some(env), ctx) {
-                Ok((code, out, err)) => (code, out, err, false),
-                Err((code, err)) => (code, String::new(), format!("{err}\n"), false),
+            let res = run_search_sync(lower == "rg", args, cwd, None, Some(env), ctx);
+            let used_ext = ctx.stats.used_external.load(Ordering::Relaxed);
+            return match res {
+                Ok((code, out, err)) => (code, out, err, used_ext),
+                Err((code, err)) => (code, String::new(), format!("{err}\n"), used_ext),
             };
         }
         "fd" => {
-            return match run_fd_sync(args, cwd, ctx) {
-                Ok((code, out)) => (code, out, String::new(), false),
+            let res = run_fd_sync(args, cwd, Some(env), ctx);
+            let used_ext = ctx.stats.used_external.load(Ordering::Relaxed);
+            return match res {
+                Ok((code, out, err)) => (code, out, err, used_ext),
                 Err(e) => (
                     if e.starts_with("[blocked by --root") { 1 } else { 2 },
                     String::new(),
                     format!("fd: {e}\n"),
-                    false,
+                    used_ext,
                 ),
             };
         }
@@ -7818,6 +8768,10 @@ pub(crate) fn dispatch_subcommand(
         }
         "which" => {
             let (c, o, e) = crate::builtins_text::run_which_sync(args, cwd, env);
+            return (c, o, e, false);
+        }
+        "date" => {
+            let (c, o, e) = crate::builtins_text::run_date_sync(args);
             return (c, o, e, false);
         }
         "fold" => {
@@ -8476,8 +9430,8 @@ mod tests {
         let matcher = RegexMatcherBuilder::new().build("needle").unwrap();
         for quiet in [false, true] {
             let (code, stdout, stderr) = search_cached_tree(
-                true, &entries, &base, &matcher, &[], &[], false, false, quiet, false, false,
-                true, true, false, EncodingMode::Auto, None, 0, 0, None,
+                true, &entries, &base, &matcher, false, &[], &[], &[], false, false, quiet, false,
+                false, false, true, true, false, EncodingMode::Auto, None, 0, 0, None, None, None,
             )
             .unwrap();
             assert_eq!(code, 2, "quiet={quiet}: {stderr}");
@@ -9440,6 +10394,158 @@ mod tests {
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn preprocess_command_handles_trailing_backslash_and_relative_chinese_paths() {
+        assert_eq!(
+            preprocess_command(r#"ls "C:\Users\张三\贝尔触摸屏\""#),
+            r#"ls "C:/Users/张三/贝尔触摸屏/""#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg Modbus .\贝尔触摸屏\子目录"#),
+            r#"rg Modbus ./贝尔触摸屏/子目录"#
+        );
+        assert_eq!(
+            preprocess_command(r#"ls "..\贝尔触摸屏\""#),
+            r#"ls "../贝尔触摸屏/""#
+        );
+    }
+
+    #[tokio::test]
+    async fn rg_and_fd_help_version_and_extended_flags() {
+        let base = std::env::temp_dir().join(format!("fastsh-rg-ext-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("Alpha.TXT"), "hello world\nneedle here\n").unwrap();
+        fs::write(base.join("beta.rs"), "fn main() {}\n").unwrap();
+        fs::write(base.join("big.txt"), "needle\n".repeat(400)).unwrap();
+
+        let cwd = base.to_string_lossy().to_string();
+
+        let help = run_command("rg --help", Some(&cwd), None).await.unwrap();
+        assert_eq!(help.exit_code, 0);
+        assert!(help.stdout.contains("fastsh built-in rg"), "{}", help.stdout);
+
+        let ver = run_command("rg --version", Some(&cwd), None).await.unwrap();
+        assert_eq!(ver.exit_code, 0);
+        assert!(ver.stdout.contains("fastsh built-in rg"));
+
+        let fd_help = run_command("fd --help", Some(&cwd), None).await.unwrap();
+        assert_eq!(fd_help.exit_code, 0);
+        assert!(fd_help.stdout.contains("fastsh built-in fd"));
+
+        // --iglob 大小写不敏感过滤 + --max-filesize 跳过 big.txt
+        let iglob = run_command("rg -l --iglob '*.txt' --max-filesize 1K needle", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(iglob.exit_code, 0, "stderr={}", iglob.stderr);
+        assert_eq!(iglob.stdout.trim(), "Alpha.TXT");
+
+        // -T 排除 rust 文件
+        let tnot = run_command("rg --files -T rust", Some(&cwd), None).await.unwrap();
+        assert_eq!(tnot.exit_code, 0);
+        assert!(!tnot.stdout.contains("beta.rs"), "{}", tnot.stdout);
+        assert!(tnot.stdout.contains("Alpha.TXT"), "{}", tnot.stdout);
+
+        // --files-without-match 列出未命中的 beta.rs
+        let fwm = run_command("rg --files-without-match needle", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(fwm.exit_code, 0);
+        assert_eq!(fwm.stdout.trim(), "beta.rs");
+
+        // 开启 --root 时不允许回退外部进程，给出友好提示且保留 unsupported flag 关键字
+        let unsup = run_command_with_root("rg --not-a-real-flag needle", Some(&cwd), None, Some(&base))
+            .await
+            .unwrap();
+        assert_eq!(unsup.exit_code, 2);
+        assert!(unsup.stderr.contains("unsupported flag"), "{}", unsup.stderr);
+        assert!(unsup.stderr.contains("rg --help"), "{}", unsup.stderr);
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn flat_chinese_dir_cold_and_hot_cache_hit() {
+        let base = std::env::temp_dir().join(format!("fastsh-中文平铺测试-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        for idx in 0..80 {
+            let content = if idx == 42 {
+                "alpha\n目标关键令牌_42\nomega\n"
+            } else {
+                "alpha\nbeta\ngamma\n"
+            };
+            fs::write(base.join(format!("文档_{idx:03}.txt")), content).unwrap();
+        }
+        let cwd = base.to_string_lossy().to_string();
+
+        // 首次冷态构建缓存，二次热态命中内存 LRU（不因 `\.` 错位而 100% miss）
+        let r1 = run_command("rg 目标关键令牌_42", Some(&cwd), None).await.unwrap();
+        assert_eq!(r1.exit_code, 0, "stderr={}", r1.stderr);
+        assert!(r1.stdout.contains("文档_042.txt:2:目标关键令牌_42"), "{}", r1.stdout);
+
+        let hits_before = workspace_cache::global().stats_summary().3;
+        let r2 = run_command("rg 目标关键令牌_42", Some(&cwd), None).await.unwrap();
+        let hits_after = workspace_cache::global().stats_summary().3;
+        assert_eq!(r2.exit_code, 0);
+        assert_eq!(r2.stdout, r1.stdout);
+        assert!(
+            hits_after > hits_before + 50,
+            "expected hot LRU hits across cached files, before={hits_before} after={hits_after}"
+        );
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn fd_dot_pattern_never_leaks_cwd_and_supports_search_path() {
+        let base = std::env::temp_dir().join(format!("fastsh-fd-dot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("proj/sub")).unwrap();
+        fs::create_dir_all(base.join("other")).unwrap();
+        fs::write(base.join("proj/a.txt"), "x\n").unwrap();
+        fs::write(base.join("proj/sub/b.txt"), "x\n").unwrap();
+        fs::write(base.join("other/c.txt"), "x\n").unwrap();
+        fs::write(base.join("outside.txt"), "x\n").unwrap();
+
+        let cwd = base.to_string_lossy().to_string();
+
+        // 核心回归：`.` 作为 pattern 传入 `fd -t f . proj`，绝不能把 CWD 下的 outside.txt 混入结果
+        let dot_res = run_command("fd -t f . proj", Some(&cwd), None).await.unwrap();
+        assert_eq!(dot_res.exit_code, 0, "stderr: {}", dot_res.stderr);
+        let lines: Vec<&str> = dot_res.stdout.lines().collect();
+        assert_eq!(lines.len(), 2, "stdout: {}", dot_res.stdout);
+        assert!(dot_res.stdout.contains("proj/a.txt"), "{}", dot_res.stdout);
+        assert!(dot_res.stdout.contains("proj/sub/b.txt"), "{}", dot_res.stdout);
+        assert!(!dot_res.stdout.contains("outside.txt"), "{}", dot_res.stdout);
+
+        // `--` 后严格按 `<pattern> [paths...]` 语义解析
+        let dd_res = run_command("fd -t f -- . proj", Some(&cwd), None).await.unwrap();
+        assert_eq!(dd_res.exit_code, 0);
+        assert_eq!(dd_res.stdout, dot_res.stdout);
+
+        // 显式 `--search-path` / `--path` 支持多目录无歧义枚举
+        let sp_res = run_command("fd -t f --search-path proj --path other", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(sp_res.exit_code, 0, "stderr: {}", sp_res.stderr);
+        assert_eq!(sp_res.stdout.lines().count(), 3, "{}", sp_res.stdout);
+        assert!(!sp_res.stdout.contains("outside.txt"), "{}", sp_res.stdout);
+
+        // 补充 grep --help / ls --help 自描述回归
+        let grep_help = run_command("grep --help", Some(&cwd), None).await.unwrap();
+        assert_eq!(grep_help.exit_code, 0);
+        assert!(grep_help.stdout.contains("fastsh built-in grep"));
+        let ls_help = run_command("ls --help", Some(&cwd), None).await.unwrap();
+        assert_eq!(ls_help.exit_code, 0);
+        assert!(ls_help.stdout.contains("fastsh built-in ls"));
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
     }
 }
 

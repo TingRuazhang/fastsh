@@ -83,6 +83,23 @@ fn main() {
     res.extend_from_slice(&group_dir);
     pad4(&mut res);
 
+    // RT_MANIFEST = 24, resource ID = 1
+    // 声明长路径感知（>260 字符中文深层目录不依赖全局注册表开关）与 UTF-8 进程活动代码页，
+    // 降低不同 Windows 10/11 主机区域设置与路径长度差异带来的兼容性风险。
+    const MANIFEST_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+    </windowsSettings>
+  </application>
+</assembly>
+"#;
+    push_res_header(&mut res, 24, 1, MANIFEST_XML.len() as u32);
+    res.extend_from_slice(MANIFEST_XML);
+    pad4(&mut res);
+
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let res_path = out_dir.join("fastsh.res");
     fs::write(&res_path, res).expect("failed to write fastsh.res");

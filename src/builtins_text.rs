@@ -3591,6 +3591,352 @@ pub(crate) fn run_awk_sync(
     vm.exit_code.or(pending_exit).unwrap_or(0)
 }
 
+// ============================================================================
+// `date` — 零外部依赖原生 POSIX `date` 内置实现
+// ============================================================================
+
+const DATE_BUILTIN_HELP: &str = r#"fastsh built-in date (native in-process POSIX date)
+
+USAGE:
+    date [OPTIONS] [+FORMAT]
+
+SUPPORTED OPTIONS:
+    -u, --utc, --universal     Display Coordinated Universal Time (UTC)
+    -I, --iso-8601[=FMT]       Output ISO 8601 date/time (date, hours, minutes, seconds, ns)
+    -R, --rfc-email, --rfc-2822 Output RFC 2822 / email date string
+    -d, --date=@EPOCH          Display time for Unix timestamp (seconds since 1970-01-01)
+    -V, --version              Print version info
+    -h, --help                 Print this help text
+
+COMMON FORMAT SPECIFIERS:
+    %Y %y %m %d %e %H %I %M %S %N %3N %s %F %T %R %D
+    %a %A %b %h %B %u %w %j %p %P %z %Z %n %t %%
+"#;
+
+pub struct DateCommand {
+    pub(crate) stats: Arc<ExecStats>,
+}
+
+impl ShellCommand for DateCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.stats.used_builtin.store(true, Ordering::Relaxed);
+        async move {
+            let args = arg_strings(&context.args);
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+            let (code, out, err) = run_date_sync(&args);
+            pipe_bytes(&mut stdout, &mut stderr, out.as_bytes(), err.as_bytes());
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+#[cfg(windows)]
+fn local_tz_offset_minutes() -> i32 {
+    #[repr(C)]
+    struct WinSystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    #[repr(C)]
+    struct TimeZoneInformation {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: WinSystemTime,
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: WinSystemTime,
+        daylight_bias: i32,
+    }
+    extern "system" {
+        fn GetTimeZoneInformation(lp_time_zone_information: *mut TimeZoneInformation) -> u32;
+    }
+    const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
+    const TIME_ZONE_ID_INVALID: u32 = 0xFFFF_FFFF;
+    let mut tzi: TimeZoneInformation = unsafe { std::mem::zeroed() };
+    let id = unsafe { GetTimeZoneInformation(&mut tzi) };
+    if id == TIME_ZONE_ID_INVALID {
+        return 0;
+    }
+    // Win32 定义 `UTC = local + Bias`，因此本地相对 UTC 的偏移分钟数需取反
+    let total_bias = if id == TIME_ZONE_ID_DAYLIGHT {
+        tzi.bias.saturating_add(tzi.daylight_bias)
+    } else {
+        tzi.bias.saturating_add(tzi.standard_bias)
+    };
+    -total_bias
+}
+
+#[cfg(not(windows))]
+fn local_tz_offset_minutes() -> i32 {
+    0
+}
+
+/// Howard Hinnant 公历转换算法：将自 1970-01-01 起的整数天转换为 `(year, month, day)`。
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = y + i64::from(m <= 2);
+    (year, m, d)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn day_of_year(year: i64, month: u32, day: u32) -> u32 {
+    const CUM_DAYS: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let base = CUM_DAYS[(month.saturating_sub(1) as usize).min(11)];
+    base + day + u32::from(month > 2 && is_leap_year(year))
+}
+
+fn format_date_parts(fmt: &str, unix_secs: i64, nanos: u32, offset_mins: i32, is_utc: bool) -> String {
+    const WDAY_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const WDAY_LONG: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MON_SHORT: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const MON_LONG: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+
+    let adj_secs = unix_secs.saturating_add(i64::from(offset_mins) * 60);
+    let days = adj_secs.div_euclid(86_400);
+    let sec_of_day = adj_secs.rem_euclid(86_400) as u32;
+    let (year, month, day) = civil_from_days(days);
+    let hour = sec_of_day / 3600;
+    let minute = (sec_of_day % 3600) / 60;
+    let second = sec_of_day % 60;
+    let wday_sun0 = (days + 4).rem_euclid(7) as usize;
+    let iso_wday = if wday_sun0 == 0 { 7 } else { wday_sun0 };
+    let yday = day_of_year(year, month, day);
+    let hour12 = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    let sign = if offset_mins < 0 { '-' } else { '+' };
+    let abs_off = offset_mins.unsigned_abs();
+    let off_h = abs_off / 60;
+    let off_m = abs_off % 60;
+    let tz_num = format!("{sign}{off_h:02}{off_m:02}");
+    let tz_colon = format!("{sign}{off_h:02}:{off_m:02}");
+    let tz_name = if is_utc { "UTC" } else { tz_num.as_str() };
+
+    let mut out = String::with_capacity(fmt.len() + 32);
+    let bytes = fmt.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 1 < bytes.len() {
+            // 支持 `%3N`（毫秒）与 `%6N`（微秒）以及 `%:z`（+08:00）
+            if bytes[i..].starts_with(b"%3N") {
+                out.push_str(&format!("{:03}", nanos / 1_000_000));
+                i += 3;
+                continue;
+            }
+            if bytes[i..].starts_with(b"%6N") {
+                out.push_str(&format!("{:06}", nanos / 1_000));
+                i += 3;
+                continue;
+            }
+            if bytes[i..].starts_with(b"%:z") {
+                out.push_str(&tz_colon);
+                i += 3;
+                continue;
+            }
+            let spec = bytes[i + 1] as char;
+            match spec {
+                '%' => out.push('%'),
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'Y' => out.push_str(&format!("{year:04}")),
+                'y' => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+                'm' => out.push_str(&format!("{month:02}")),
+                'd' => out.push_str(&format!("{day:02}")),
+                'e' => out.push_str(&format!("{day:2}")),
+                'H' => out.push_str(&format!("{hour:02}")),
+                'I' => out.push_str(&format!("{hour12:02}")),
+                'M' => out.push_str(&format!("{minute:02}")),
+                'S' => out.push_str(&format!("{second:02}")),
+                'N' => out.push_str(&format!("{nanos:09}")),
+                's' => out.push_str(&unix_secs.to_string()),
+                'F' => out.push_str(&format!("{year:04}-{month:02}-{day:02}")),
+                'T' => out.push_str(&format!("{hour:02}:{minute:02}:{second:02}")),
+                'R' => out.push_str(&format!("{hour:02}:{minute:02}")),
+                'D' => out.push_str(&format!("{month:02}/{day:02}/{:02}", year.rem_euclid(100))),
+                'a' => out.push_str(WDAY_SHORT[wday_sun0]),
+                'A' => out.push_str(WDAY_LONG[wday_sun0]),
+                'b' | 'h' => out.push_str(MON_SHORT[(month - 1) as usize]),
+                'B' => out.push_str(MON_LONG[(month - 1) as usize]),
+                'u' => out.push_str(&iso_wday.to_string()),
+                'w' => out.push_str(&wday_sun0.to_string()),
+                'j' => out.push_str(&format!("{yday:03}")),
+                'p' => out.push_str(if hour < 12 { "AM" } else { "PM" }),
+                'P' => out.push_str(if hour < 12 { "am" } else { "pm" }),
+                'z' => out.push_str(&tz_num),
+                'Z' => out.push_str(tz_name),
+                other => {
+                    out.push('%');
+                    out.push(other);
+                }
+            }
+            i += 2;
+        } else {
+            let ch = fmt[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn parse_date_override(raw: &str) -> Result<(i64, u32), String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('@') {
+        if let Some((sec_s, frac_s)) = rest.split_once('.') {
+            let secs: i64 = sec_s
+                .parse()
+                .map_err(|_| format!("date: invalid timestamp '{raw}'"))?;
+            let padded = format!("{:0<9}", &frac_s[..frac_s.len().min(9)]);
+            let nanos: u32 = padded
+                .parse()
+                .map_err(|_| format!("date: invalid timestamp '{raw}'"))?;
+            return Ok((secs, nanos));
+        }
+        let secs: i64 = rest
+            .parse()
+            .map_err(|_| format!("date: invalid timestamp '{raw}'"))?;
+        return Ok((secs, 0));
+    }
+    Err(format!(
+        "date: unsupported --date value '{raw}' (expected @<unix_seconds>)"
+    ))
+}
+
+/// 同步执行内置 `date` 命令，返回 `(exit_code, stdout, stderr)`。
+pub(crate) fn run_date_sync(args: &[String]) -> (i32, String, String) {
+    let mut use_utc = false;
+    let mut format_str: Option<String> = None;
+    let mut iso_mode: Option<String> = None;
+    let mut rfc_email = false;
+    let mut epoch_override: Option<(i64, u32)> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if let Some(fmt) = arg.strip_prefix('+') {
+            format_str = Some(fmt.to_string());
+            i += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "-h" | "--help" => return (0, DATE_BUILTIN_HELP.to_string(), String::new()),
+            "-V" | "--version" => {
+                return (
+                    0,
+                    format!("fastsh built-in date {}\n", env!("CARGO_PKG_VERSION")),
+                    String::new(),
+                );
+            }
+            "-u" | "--utc" | "--universal" => use_utc = true,
+            "-R" | "--rfc-email" | "--rfc-2822" | "--rfc-822" => rfc_email = true,
+            "-I" | "--iso-8601" => iso_mode = Some("date".to_string()),
+            s if s.starts_with("-I") => iso_mode = Some(s[2..].to_string()),
+            s if s.starts_with("--iso-8601=") => iso_mode = Some(s[11..].to_string()),
+            "-d" | "--date" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return (1, String::new(), "date: --date requires a value\n".to_string());
+                };
+                match parse_date_override(val) {
+                    Ok(ts) => epoch_override = Some(ts),
+                    Err(e) => return (1, String::new(), format!("{e}\n")),
+                }
+            }
+            s if s.starts_with("--date=") => match parse_date_override(&s[7..]) {
+                Ok(ts) => epoch_override = Some(ts),
+                Err(e) => return (1, String::new(), format!("{e}\n")),
+            },
+            other => {
+                return (
+                    1,
+                    String::new(),
+                    format!("date: unsupported option '{other}' (run 'date --help' for usage)\n"),
+                );
+            }
+        }
+        i += 1;
+    }
+
+    let (unix_secs, nanos) = match epoch_override {
+        Some(ts) => ts,
+        None => match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+            Err(e) => (-(e.duration().as_secs() as i64), 0),
+        },
+    };
+    let offset_mins = if use_utc { 0 } else { local_tz_offset_minutes() };
+
+    let effective_fmt = if let Some(custom) = format_str {
+        custom
+    } else if rfc_email {
+        "%a, %d %b %Y %H:%M:%S %z".to_string()
+    } else if let Some(iso) = iso_mode {
+        match iso.as_str() {
+            "" | "date" => "%Y-%m-%d".to_string(),
+            "hours" => "%Y-%m-%dT%H%:z".to_string(),
+            "minutes" => "%Y-%m-%dT%H:%M%:z".to_string(),
+            "seconds" => "%Y-%m-%dT%H:%M:%S%:z".to_string(),
+            "ns" => "%Y-%m-%dT%H:%M:%S,%N%:z".to_string(),
+            bad => {
+                return (
+                    1,
+                    String::new(),
+                    format!("date: invalid --iso-8601 specifier '{bad}'\n"),
+                );
+            }
+        }
+    } else {
+        "%a %b %e %H:%M:%S %Z %Y".to_string()
+    };
+
+    let mut rendered = format_date_parts(&effective_fmt, unix_secs, nanos, offset_mins, use_utc);
+    rendered.push('\n');
+    (0, rendered, String::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3644,5 +3990,34 @@ mod tests {
             .unwrap();
         assert_eq!(pinned_res.exit_code, 0, "stderr: {}", pinned_res.stderr);
         assert_eq!(pinned_res.stdout, "5\n");
+    }
+
+    #[tokio::test]
+    async fn date_builtin_formats_utc_iso_rfc_and_help() {
+        // 2026-12-09T01:30:45Z == 1796779845
+        let (c, o, e) = run_date_sync(&[
+            "-u".into(),
+            "-d".into(),
+            "@1796779845".into(),
+            "+%Y-%m-%d %H:%M:%S %Z %s".into(),
+        ]);
+        assert_eq!(c, 0, "stderr: {e}");
+        assert_eq!(o, "2026-12-09 01:30:45 UTC 1796779845\n");
+
+        let (c_iso, o_iso, _) = run_date_sync(&["-u".into(), "-d".into(), "@0".into(), "-Iseconds".into()]);
+        assert_eq!(c_iso, 0);
+        assert_eq!(o_iso, "1970-01-01T00:00:00+00:00\n");
+
+        let (c_rfc, o_rfc, _) = run_date_sync(&["-u".into(), "-d".into(), "@0".into(), "-R".into()]);
+        assert_eq!(c_rfc, 0);
+        assert_eq!(o_rfc, "Thu, 01 Jan 1970 00:00:00 +0000\n");
+
+        let help = crate::shell::run_command("date --help", None, None).await.unwrap();
+        assert_eq!(help.exit_code, 0);
+        assert!(help.stdout.contains("fastsh built-in date"), "{}", help.stdout);
+
+        let now = crate::shell::run_command("date +%Y-%m-%d", None, None).await.unwrap();
+        assert_eq!(now.exit_code, 0, "stderr: {}", now.stderr);
+        assert_eq!(now.stdout.trim().len(), 10, "stdout: {}", now.stdout);
     }
 }
